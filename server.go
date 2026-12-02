@@ -690,6 +690,7 @@ function preroll(info) {
   spare.info = info;
   spare.el.src = '/media/' + info.key + '.mp4';
   spare.el.load();
+  if (info.seriesId && info.vid) fetch('/danmaku?s=' + info.seriesId + '&v=' + info.vid).catch(() => {});
 }
 function dropSpare() {
   spare.info = null;
@@ -827,23 +828,28 @@ document.addEventListener('webkitfullscreenchange', fsChanged);
 // can be caught up; with no lane free it is left out. They move with the
 // video: paused, at its speed, and from where it seeks to.
 const DM_SECONDS = 8; // of video, to cross the picture
-const dm = { items: [], next: 0, on: store.get('danmaku', true), token: 0, live: new Set(), lanes: [], recent: new Map() };
+const dm = { vid: '', items: [], next: 0, lastTime: 0, on: store.get('danmaku', true), token: 0, live: new Set(), lanes: [], recent: new Map() };
 const dmLayer = $('dm');
+function dmVideoReady() {
+  return !!(cur && dm.vid === cur.vid && v.readyState >= 1 && v.getAttribute('src') === '/media/' + cur.key + '.mp4');
+}
 function dmClear() { for (const a of dm.live) a.cancel(); dm.live.clear(); dmLayer.textContent = ''; dm.lanes = []; dm.recent.clear(); }
 function dmSeek() {
   dmClear();
-  const t = v.currentTime;
+  const t = dmVideoReady() ? v.currentTime : 0;
+  dm.lastTime = t;
   let lo = 0, hi = dm.items.length;
   while (lo < hi) { const mid = (lo + hi) >> 1; if (dm.items[mid].time < t) lo = mid + 1; else hi = mid; }
   dm.next = lo;
 }
 async function dmLoad(info) {
   const my = ++dm.token;
-  dm.items = []; dmSeek();
+  dm.vid = info.vid || ''; dm.items = []; dmSeek();
   if (!info.seriesId) return;
   try {
     const r = await (await fetch('/danmaku?s=' + info.seriesId + '&v=' + info.vid)).json();
     if (my !== dm.token) return;
+    dm.vid = info.vid || '';
     dm.items = r.items || []; dmSeek();
     $('dmb').title = r.error && !dm.items.length ? '弹幕暂不可用 (D)' : '弹幕 (D)';
   } catch (_) {}
@@ -905,8 +911,10 @@ function dmShoot(item) {
 }
 function dmTick() {
   requestAnimationFrame(dmTick);
-  if (!dm.on || v.paused || v.seeking || !dm.items.length) return;
+  if (!dm.on || v.paused || v.seeking || !dm.items.length || !dmVideoReady()) return;
   const t = v.currentTime;
+  if (t < dm.lastTime - 0.5) dmSeek();
+  dm.lastTime = t;
   // Those just passed; those left far behind, as after a stall, are skipped.
   while (dm.next < dm.items.length && dm.items[dm.next].time <= t) {
     const it = dm.items[dm.next++];
@@ -915,7 +923,8 @@ function dmTick() {
 }
 requestAnimationFrame(dmTick);
 onV('seeking', dmSeek);
-onV('emptied', dmClear);
+onV('seeked', dmSeek);
+onV('emptied', () => { dmClear(); dm.next = 0; dm.lastTime = 0; });
 onV('pause', () => { for (const a of dm.live) a.pause(); });
 onV('play', () => { for (const a of dm.live) a.play(); });
 onV('ratechange', () => { for (const a of dm.live) a.playbackRate = v.playbackRate; });
@@ -947,6 +956,7 @@ onV('loadedmetadata', () => {
   v.playbackRate = hold.on ? HOLD_RATE : store.get('speed', 1);
   if (switching) { v.currentTime = Math.min(switching.t, Math.max(0, v.duration - 1)); toast('已切换至 ' + switching.label); switching = null; }
   else if (cur && cur.start > 3 && cur.start < v.duration - 5) { v.currentTime = cur.start; toast('从 ' + clock(cur.start) + ' 继续播放'); }
+  dmSeek();
   if (cur && v.videoWidth) post('/meta?v=' + cur.vid + '&w=' + v.videoWidth + '&h=' + v.videoHeight);
 });
 onV('timeupdate', () => { if (!v.paused && Date.now() - lastReport > 5000) report(false); });

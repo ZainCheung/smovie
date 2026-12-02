@@ -45,8 +45,8 @@ func join(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
 // signedRequest is a POST of payload to an app API, signed as playback's.
 func signedRequest(ctx context.Context, api string, payload []byte, dev *device, now time.Time) (*http.Request, error) {
-	if api == mobileVideoAPI || api == activeProfile().raw.Playback.MobileVideoAPI {
-		return signedMobileRequest(ctx, payload, dev, now)
+	if isMobileV5PlaybackAPI(api, activeProfile().raw.Playback) {
+		return signedMobileRequestURL(ctx, api, payload, dev, now)
 	}
 	return signedAPIRequest(ctx, http.MethodPost, api, nil, payload, dev, now)
 }

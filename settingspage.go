@@ -101,20 +101,32 @@ func (a *app) protocolRows(c *ui.Context) {
 		sourceLabel = "内置基线"
 	}
 	detail := fmt.Sprintf("策略版本 %s · %s", st.Version, sourceLabel)
-	if a.protocolChecking {
+	if a.protocolUpdating {
+		detail = "正在更新取源协议策略…"
+	} else if a.protocolChecking {
 		detail = "正在检查并校验协议策略…"
+	} else if a.pendingProtocol != nil {
+		detail = fmt.Sprintf("新策略 %s 可用（无需重启） · 当前 %s", a.pendingProtocol.Version, st.Version)
 	} else if st.LastError != "" {
 		detail += " · 上次检查失败：" + st.LastError
 	}
 	settingRow(c, "取源协议策略", detail, func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			checkBtn := ui.Button(c.Key("protocol-refresh"), "检查策略更新").Disabled(a.protocolChecking)
-			if checkBtn.Clicked() {
-				a.refreshProtocolAsync(c)
+			if a.pendingProtocol != nil {
+				applyBtn := ui.Button(c.Key("protocol-apply"), "更新策略").Disabled(a.protocolUpdating)
+				if applyBtn.Clicked() {
+					a.startProtocolUpdate()
+				}
+			} else {
+				checkBtn := ui.Button(c.Key("protocol-refresh"), "检查策略更新").Disabled(a.protocolChecking)
+				if checkBtn.Clicked() {
+					a.refreshProtocolAsync(c)
+				}
 			}
 			if st.Source != "embedded" {
 				if ui.Button(c.Key("protocol-reset"), "恢复默认").Clicked() {
 					a.protocolStatus = hongguo.ResetProtocol()
+					a.pendingProtocol = nil
 					c.Toast("已恢复内置协议基线")
 				}
 			}
@@ -156,9 +168,12 @@ func (a *app) refreshProtocolAsync(c *ui.Context) {
 			win.Update(func() {
 				a.protocolChecking = false
 				a.protocolStatus = st
+				if err == nil {
+					a.pendingProtocol = nil
+					a.pendingToast = "取源策略已是最新（" + st.Version + "）"
+				}
 			})
 		}
-		_ = err
 	}()
 	c.Toast("正在检查最新协议策略…")
 }

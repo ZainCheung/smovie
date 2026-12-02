@@ -129,6 +129,7 @@ func (a *app) navBar(c *ui.Context, scrolled float32) {
 		})
 		ui.Spacer(c)
 		ui.Row(c.Key("nav-tools")).Gap(12).AlignItems(ui.Center).Children(func() {
+			a.navProtocolUpdateButton(c)
 			a.navUpdateButton(c)
 
 			searchBtn := ui.ButtonBase(c.Key("nav-search")).Size(32, 32).Radius(16).Center().Label("搜索").Tooltip("搜索")

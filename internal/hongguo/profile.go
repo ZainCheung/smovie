@@ -47,7 +47,7 @@ const DefaultProtocolPublicKey = "LucWK1ts68/tzDWKR5VcuRyQsAlg9kwPEZnnPT5q9EU="
 // target. A policy bundle may rotate subdomains or paths within these origins,
 // but can never redirect client traffic to arbitrary external hosts (SSRF).
 var (
-	trustedAPISuffixes       = []string{"fqnovel.com"}
+	trustedAPISuffixes       = []string{"fqnovel.com", "snssdk.com"}
 	trustedVideoInfoSuffixes = []string{"snssdk.com"}
 	trustedMediaSuffixes     = []string{"qznovelvod.com", "fqnovelvod.com", "douyinvod.com"}
 	trustedCatalogSuffixes   = []string{"hongguoduanju.com"}
@@ -71,6 +71,7 @@ type PlaybackProfile struct {
 	RouteOrder              []string                `json:"route_order,omitempty"`
 	AppAPIBase              string                  `json:"app_api_base,omitempty"`
 	SingleVideoAPI          string                  `json:"single_video_api,omitempty"`
+	PreloadVideoAPI         string                  `json:"preload_video_api,omitempty"`
 	MobileVideoAPI          string                  `json:"mobile_video_api,omitempty"`
 	TabVideoAPI             string                  `json:"tab_video_api,omitempty"`
 	FallbackHost            string                  `json:"fallback_host,omitempty"`
@@ -143,11 +144,32 @@ type DanmakuProfile struct {
 
 // ProtocolOptions configures where protocol profiles are cached and fetched.
 type ProtocolOptions struct {
-	CacheDir   string       // directory storing last-good protocol-profile.json(.sig)
-	AppVersion string       // running app semver for compatibility range checks
-	RemoteURL  string       // defaults to DefaultProtocolURL
-	PublicKey  string       // base64 Ed25519 public key; defaults to DefaultProtocolPublicKey
-	HTTPClient *http.Client // optional HTTP client for fetching remote profiles
+	CacheDir   string               // directory storing last-good protocol-profile.json(.sig)
+	AppVersion string               // running app semver for compatibility range checks
+	RemoteURL  string               // defaults to DefaultProtocolURL
+	PublicKey  string               // base64 Ed25519 public key; defaults to DefaultProtocolPublicKey
+	HTTPClient *http.Client         // optional HTTP client for fetching remote profiles
+	OnUpdate   func(ProtocolStatus) // optional callback invoked when RefreshProtocol activates a policy
+}
+
+// ProtocolUpdate represents a verified remote protocol policy newer than the
+// currently active one. Calling Apply persists and activates it immediately
+// without restarting the application.
+type ProtocolUpdate struct {
+	Version  string
+	raw      []byte
+	sig      []byte
+	compiled *resolvedProfile
+	cacheDir string
+}
+
+// Apply persists the verified policy to the cache directory and activates it
+// atomically in memory. No app restart is required.
+func (u *ProtocolUpdate) Apply() (ProtocolStatus, error) {
+	if u == nil || u.compiled == nil {
+		return CurrentProtocolStatus(), errors.New("协议策略更新无效")
+	}
+	return activateCompiledProfile(u.cacheDir, u.raw, u.sig, u.compiled)
 }
 
 // ProtocolStatus reports the currently active protocol policy for the UI.
@@ -170,11 +192,15 @@ type resolvedProfile struct {
 	codecNegOn bool
 }
 
+const autoRefreshCooldown = 10 * time.Minute
+
 var (
-	currentProfile atomic.Pointer[resolvedProfile]
-	protocolMu     sync.Mutex
-	protocolOpts   ProtocolOptions
-	protocolErr    string
+	currentProfile    atomic.Pointer[resolvedProfile]
+	protocolMu        sync.Mutex
+	protocolOpts      ProtocolOptions
+	protocolErr       string
+	protocolInitDone  bool
+	lastAutoRefreshAt time.Time
 )
 
 func init() {
@@ -203,6 +229,8 @@ func InitProtocol(opts ProtocolOptions) {
 	}
 	protocolOpts = opts
 	protocolErr = ""
+	protocolInitDone = true
+	lastAutoRefreshAt = time.Time{}
 	if opts.CacheDir == "" {
 		return
 	}
@@ -234,13 +262,15 @@ func InitProtocol(opts ProtocolOptions) {
 		protocolErr = "本地缓存策略不可用：" + err.Error()
 		return
 	}
+	// Do not let a stale disk cache downgrade a newer embedded baseline after
+	// an app upgrade.
+	if cur := activeProfile(); cur != nil && isNewerProfileVersion(cur.raw.ProfileVersion, compiled.raw.ProfileVersion) {
+		return
+	}
 	currentProfile.Store(compiled)
 }
 
-// RefreshProtocol fetches the latest signed protocol policy from the remote
-// release URL, verifies its Ed25519 signature, checks version and domain
-// constraints, persists it as last-good cache, and activates it atomically.
-func RefreshProtocol(ctx context.Context) (ProtocolStatus, error) {
+func fetchVerifiedProfile(ctx context.Context) (ProtocolOptions, []byte, []byte, *resolvedProfile, error) {
 	protocolMu.Lock()
 	opts := protocolOpts
 	protocolMu.Unlock()
@@ -253,10 +283,10 @@ func RefreshProtocol(ctx context.Context) (ProtocolStatus, error) {
 	}
 	pub, err := decodePublicKey(opts.PublicKey)
 	if err != nil {
-		return setProtocolErr(fmt.Errorf("协议公钥配置无效：%w", err))
+		return opts, nil, nil, nil, fmt.Errorf("协议公钥配置无效：%w", err)
 	}
 	if err := validateRemoteProfileURL(opts.RemoteURL); err != nil {
-		return setProtocolErr(err)
+		return opts, nil, nil, nil, err
 	}
 	client := opts.HTTPClient
 	if client == nil {
@@ -264,22 +294,25 @@ func RefreshProtocol(ctx context.Context) (ProtocolStatus, error) {
 	}
 	raw, err := fetchBounded(ctx, client, opts.RemoteURL, maxProfileBytes)
 	if err != nil {
-		return setProtocolErr(fmt.Errorf("拉取协议策略失败：%w", err))
+		return opts, nil, nil, nil, fmt.Errorf("拉取协议策略失败：%w", err)
 	}
 	sigRaw, err := fetchBounded(ctx, client, opts.RemoteURL+".sig", 4096)
 	if err != nil {
-		return setProtocolErr(fmt.Errorf("拉取策略签名失败：%w", err))
+		return opts, nil, nil, nil, fmt.Errorf("拉取策略签名失败：%w", err)
 	}
 	if err := verifyProfileSignature(raw, sigRaw, pub); err != nil {
-		return setProtocolErr(fmt.Errorf("协议策略签名校验失败：%w", err))
+		return opts, nil, nil, nil, fmt.Errorf("协议策略签名校验失败：%w", err)
 	}
-	now := time.Now()
-	compiled, err := compileProfile(raw, opts.AppVersion, "remote", now)
+	compiled, err := compileProfile(raw, opts.AppVersion, "remote", time.Now())
 	if err != nil {
-		return setProtocolErr(fmt.Errorf("协议策略校验未通过：%w", err))
+		return opts, nil, nil, nil, fmt.Errorf("协议策略校验未通过：%w", err)
 	}
-	if opts.CacheDir != "" {
-		if err := writeProfileCache(opts.CacheDir, raw, sigRaw); err != nil {
+	return opts, raw, sigRaw, compiled, nil
+}
+
+func activateCompiledProfile(cacheDir string, raw, sigRaw []byte, compiled *resolvedProfile) (ProtocolStatus, error) {
+	if cacheDir != "" {
+		if err := writeProfileCache(cacheDir, raw, sigRaw); err != nil {
 			return setProtocolErr(fmt.Errorf("保存策略缓存失败：%w", err))
 		}
 	}
@@ -288,8 +321,72 @@ func RefreshProtocol(ctx context.Context) (ProtocolStatus, error) {
 
 	protocolMu.Lock()
 	protocolErr = ""
+	lastAutoRefreshAt = routeClock()
+	onUpdate := protocolOpts.OnUpdate
 	protocolMu.Unlock()
-	return CurrentProtocolStatus(), nil
+	st := CurrentProtocolStatus()
+	if onUpdate != nil {
+		onUpdate(st)
+	}
+	return st, nil
+}
+
+// CheckProtocolUpdate fetches and verifies the latest remote protocol policy
+// without activating it. It returns a non-nil ProtocolUpdate only when the
+// remote policy version is strictly newer than the active one.
+func CheckProtocolUpdate(ctx context.Context) (*ProtocolUpdate, error) {
+	opts, raw, sigRaw, compiled, err := fetchVerifiedProfile(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cur := activeProfile()
+	if cur != nil && !isNewerProfileVersion(compiled.raw.ProfileVersion, cur.raw.ProfileVersion) {
+		return nil, nil
+	}
+	return &ProtocolUpdate{
+		Version:  compiled.raw.ProfileVersion,
+		raw:      raw,
+		sig:      sigRaw,
+		compiled: compiled,
+		cacheDir: opts.CacheDir,
+	}, nil
+}
+
+// RefreshProtocol fetches the latest signed protocol policy from the remote
+// release URL, verifies its Ed25519 signature, checks version and domain
+// constraints, persists it as last-good cache, and activates it atomically.
+func RefreshProtocol(ctx context.Context) (ProtocolStatus, error) {
+	opts, raw, sigRaw, compiled, err := fetchVerifiedProfile(ctx)
+	if err != nil {
+		return setProtocolErr(err)
+	}
+	return activateCompiledProfile(opts.CacheDir, raw, sigRaw, compiled)
+}
+
+// maybeAutoRefreshProtocol attempts a cooldown-gated remote policy refresh
+// after all playback routes return empty responses. It returns true only when
+// a newer policy version was verified and activated.
+func maybeAutoRefreshProtocol(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	now := routeClock()
+	protocolMu.Lock()
+	if !protocolInitDone || (!lastAutoRefreshAt.IsZero() && now.Sub(lastAutoRefreshAt) < autoRefreshCooldown) {
+		protocolMu.Unlock()
+		return false
+	}
+	lastAutoRefreshAt = now
+	protocolMu.Unlock()
+
+	prevVersion := CurrentProtocolStatus().Version
+	refreshCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	st, err := RefreshProtocol(refreshCtx)
+	if err != nil {
+		return false
+	}
+	return st.Version != "" && st.Version != prevVersion
 }
 
 // ResetProtocol removes any cached hotfix policy and restores the embedded
@@ -343,6 +440,7 @@ func resetPlaybackSession() {
 		<-playbackGate
 	default:
 	}
+	resetRouteHealth()
 	resetOpenhongguoClient()
 }
 
@@ -530,6 +628,7 @@ func mergeProfileDefaults(p, base *ProtocolProfile) {
 	}
 	fillString(&pb.AppAPIBase, bpb.AppAPIBase)
 	fillString(&pb.SingleVideoAPI, bpb.SingleVideoAPI)
+	fillString(&pb.PreloadVideoAPI, bpb.PreloadVideoAPI)
 	fillString(&pb.MobileVideoAPI, bpb.MobileVideoAPI)
 	fillString(&pb.TabVideoAPI, bpb.TabVideoAPI)
 	fillString(&pb.FallbackHost, bpb.FallbackHost)
@@ -605,6 +704,11 @@ func validateProfileURLs(p *ProtocolProfile) error {
 	} {
 		if err := checkTrustedURL(raw, trustedAPISuffixes); err != nil {
 			return fmt.Errorf("%s 不受信任：%w", name, err)
+		}
+	}
+	if p.Playback.PreloadVideoAPI != "" {
+		if err := checkTrustedURL(p.Playback.PreloadVideoAPI, trustedAPISuffixes); err != nil {
+			return fmt.Errorf("playback.preload_video_api 不受信任：%w", err)
 		}
 	}
 	if p.Playback.OpenhongguoAPIOrigin != "" {
@@ -684,6 +788,54 @@ func parseSemver(v string) [3]int {
 		out[i], _ = strconv.Atoi(parts[i])
 	}
 	return out
+}
+
+// isNewerProfileVersion reports whether candidate is newer than current for
+// profile_version strings such as "2026.12.02-2".
+func isNewerProfileVersion(candidate, current string) bool {
+	c := strings.TrimSpace(candidate)
+	cur := strings.TrimSpace(current)
+	if c == "" || c == cur {
+		return false
+	}
+	if cur == "" {
+		return true
+	}
+	cNums, cRest := parseProfileVersionTokens(c)
+	curNums, curRest := parseProfileVersionTokens(cur)
+	n := len(cNums)
+	if len(curNums) > n {
+		n = len(curNums)
+	}
+	for i := 0; i < n; i++ {
+		var a, b int
+		if i < len(cNums) {
+			a = cNums[i]
+		}
+		if i < len(curNums) {
+			b = curNums[i]
+		}
+		if a != b {
+			return a > b
+		}
+	}
+	return cRest > curRest
+}
+
+func parseProfileVersionTokens(v string) ([]int, string) {
+	parts := strings.FieldsFunc(v, func(r rune) bool { return r == '.' || r == '-' })
+	var nums []int
+	var rest []string
+	for _, p := range parts {
+		if len(rest) == 0 {
+			if n, err := strconv.Atoi(p); err == nil {
+				nums = append(nums, n)
+				continue
+			}
+		}
+		rest = append(rest, p)
+	}
+	return nums, strings.Join(rest, "-")
 }
 
 func (r *resolvedProfile) hasRoute(name string) bool {

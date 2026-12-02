@@ -35,7 +35,7 @@ func TestProtocolRefreshVerifyCacheAndReset(t *testing.T) {
 	if err := json.Unmarshal(embeddedProfileJSON, &p); err != nil {
 		t.Fatal(err)
 	}
-	p.ProfileVersion = "2026.11.25-hotfix"
+	p.ProfileVersion = "2099.01.01-hotfix"
 	p.MinAppVersion = "0.1.10"
 	p.MaxAppVersion = "0.9.99"
 	p.Playback.RouteOrder = []string{"v5_full", "openhongguo"}
@@ -75,7 +75,7 @@ func TestProtocolRefreshVerifyCacheAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RefreshProtocol failed: %v", err)
 	}
-	if st.Source != "remote" || st.Version != "2026.11.25-hotfix" {
+	if st.Source != "remote" || st.Version != "2099.01.01-hotfix" {
 		t.Fatalf("unexpected status after refresh: %+v", st)
 	}
 	if activeProfile().raw.Playback.FullDeviceLevel != 1 || activeProfile().raw.Playback.MedusaV5.FullField21Status != 312 {
@@ -114,13 +114,13 @@ func TestProtocolRefreshVerifyCacheAndReset(t *testing.T) {
 		PublicKey:  pubB64,
 		HTTPClient: srv.Client(),
 	})
-	if st := CurrentProtocolStatus(); st.Source != "cached" || st.Version != "2026.11.25-hotfix" {
+	if st := CurrentProtocolStatus(); st.Source != "cached" || st.Version != "2099.01.01-hotfix" {
 		t.Fatalf("expected cached profile on restart, got %+v", st)
 	}
 
 	// ResetProtocol removes cache and restores embedded baseline.
 	reset := ResetProtocol()
-	if reset.Source != "embedded" || reset.Version == "2026.11.25-hotfix" {
+	if reset.Source != "embedded" || reset.Version == "2099.01.01-hotfix" {
 		t.Fatalf("expected embedded baseline after reset, got %+v", reset)
 	}
 	if _, err := os.Stat(filepath.Join(cacheDir, "protocol-profile.json")); !os.IsNotExist(err) {
@@ -291,5 +291,92 @@ func TestEmbeddedProfileHotfixCompatibility(t *testing.T) {
 	if strings.HasPrefix(p.Playback.MobileVideoAPI, p.Playback.AppAPIBase+"/") {
 		t.Fatalf("mobile_video_api (%s) must not share host with app_api_base (%s) to prevent v0.1.16-v0.1.18 retry fallback to V3 signing",
 			p.Playback.MobileVideoAPI, p.Playback.AppAPIBase)
+	}
+	// Legacy v0.1.16-v0.1.18 clients only allow fqnovel.com on these fields.
+	for name, raw := range map[string]string{
+		"app_api_base":     p.Playback.AppAPIBase,
+		"single_video_api": p.Playback.SingleVideoAPI,
+		"mobile_video_api": p.Playback.MobileVideoAPI,
+		"tab_video_api":    p.Playback.TabVideoAPI,
+	} {
+		if err := checkTrustedURL(raw, []string{"fqnovel.com"}); err != nil {
+			t.Fatalf("legacy v0.1.16-v0.1.18 compatibility broken on %s: %v", name, err)
+		}
+	}
+}
+
+func TestCheckProtocolUpdateAndStaleCacheGuard(t *testing.T) {
+	isolatePlaybackSession(t)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+
+	makeBundle := func(ver string) ([]byte, []byte) {
+		var p ProtocolProfile
+		_ = json.Unmarshal(embeddedProfileJSON, &p)
+		p.ProfileVersion = ver
+		raw, _ := json.Marshal(p)
+		return raw, signTestProfile(t, priv, raw)
+	}
+
+	curRaw, _ := makeBundle("2026.12.02-2")
+	olderRaw, olderSig := makeBundle("2026.12.02-1")
+	newerRaw, newerSig := makeBundle("2026.12.03-1")
+
+	activeRaw, activeSig := newerRaw, newerSig
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".sig") {
+			_, _ = w.Write(activeSig)
+			return
+		}
+		_, _ = w.Write(activeRaw)
+	}))
+	defer srv.Close()
+
+	base, _ := compileProfile(curRaw, "0.1.19", "embedded", time.Time{})
+	currentProfile.Store(base)
+
+	// Stale cache older than embedded baseline must be ignored by InitProtocol.
+	cacheDir := t.TempDir()
+	if err := writeProfileCache(cacheDir, olderRaw, olderSig); err != nil {
+		t.Fatal(err)
+	}
+	InitProtocol(ProtocolOptions{
+		CacheDir:   cacheDir,
+		AppVersion: "0.1.19",
+		RemoteURL:  srv.URL + "/protocol-profile.json",
+		PublicKey:  pubB64,
+		HTTPClient: srv.Client(),
+	})
+	if st := CurrentProtocolStatus(); st.Version != "2026.12.02-2" || st.Source != "embedded" {
+		t.Fatalf("stale cache downgraded embedded baseline: %+v", st)
+	}
+
+	// Newer remote profile is detected without activating until Apply is called.
+	up, err := CheckProtocolUpdate(context.Background())
+	if err != nil || up == nil || up.Version != "2026.12.03-1" {
+		t.Fatalf("expected newer protocol update, got up=%+v err=%v", up, err)
+	}
+	if st := CurrentProtocolStatus(); st.Version != "2026.12.02-2" {
+		t.Fatalf("CheckProtocolUpdate activated profile prematurely: %+v", st)
+	}
+
+	// Apply activates live immediately.
+	st, err := up.Apply()
+	if err != nil || st.Version != "2026.12.03-1" || st.Source != "remote" {
+		t.Fatalf("Apply failed: st=%+v err=%v", st, err)
+	}
+
+	// Same or older remote version reports no update.
+	up, err = CheckProtocolUpdate(context.Background())
+	if err != nil || up != nil {
+		t.Fatalf("expected no update when already on latest, got up=%+v err=%v", up, err)
+	}
+	activeRaw, activeSig = olderRaw, olderSig
+	up, err = CheckProtocolUpdate(context.Background())
+	if err != nil || up != nil {
+		t.Fatalf("expected no update for older remote profile, got up=%+v err=%v", up, err)
 	}
 }

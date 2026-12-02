@@ -157,6 +157,15 @@ func isolatePlaybackSession(t *testing.T) {
 	old := playbackDevice
 	oldProfile := currentProfile.Load()
 	oldSigner := CurrentSignerConfig()
+	oldClock := routeClock
+	protocolMu.Lock()
+	oldProtoInit := protocolInitDone
+	oldAutoRefresh := lastAutoRefreshAt
+	protocolInitDone = false
+	lastAutoRefreshAt = time.Time{}
+	protocolMu.Unlock()
+	routeClock = time.Now
+	resetRouteHealth()
 	ohgMu.Lock()
 	oldBackup := ohgBackupEnabled
 	oldTransport := ohgTransportOverride
@@ -174,6 +183,7 @@ func isolatePlaybackSession(t *testing.T) {
 		// can evolve independently without breaking protocol-mechanic tests.
 		base.raw.Playback.RouteOrder = []string{"v5_post", "v5_tab", "v5_full"}
 		base.routeSet = map[string]bool{"v5_post": true, "v5_tab": true, "v5_full": true}
+		base.raw.Playback.PreloadVideoAPI = ""
 		base.raw.Playback.MobileVideoAPI = mobileVideoAPI
 		base.raw.Playback.MobileVersionCode = "74332"
 		base.raw.Playback.MobileVersionName = "7.4.3.32"
@@ -189,6 +199,12 @@ func isolatePlaybackSession(t *testing.T) {
 	t.Cleanup(func() {
 		playbackDevice = old
 		currentProfile.Store(oldProfile)
+		routeClock = oldClock
+		resetRouteHealth()
+		protocolMu.Lock()
+		protocolInitDone = oldProtoInit
+		lastAutoRefreshAt = oldAutoRefresh
+		protocolMu.Unlock()
 		_ = SetSignerConfig(oldSigner.URL, oldSigner.Token)
 		ohgMu.Lock()
 		ohgBackupEnabled = oldBackup
@@ -218,8 +234,12 @@ func TestResolvePlaySignsRequestsAndRenewal(t *testing.T) {
 			}
 			return jsonResponse(""), nil
 		}
-		if !strings.HasPrefix(req.URL.String(), mobileVideoAPI+"?") {
-			t.Fatalf("unexpected endpoint %s", req.URL.Path)
+		wantAPI := mobileVideoAPI
+		if playCalls == 1 {
+			wantAPI = replaceURLHost(mobileVideoAPI, activeProfile().raw.Playback.FallbackHost)
+		}
+		if !strings.HasPrefix(req.URL.String(), wantAPI+"?") {
+			t.Fatalf("unexpected endpoint %s (want %s)", req.URL.String(), wantAPI)
 		}
 		playCalls++
 		body, err := io.ReadAll(req.Body)
@@ -1051,8 +1071,8 @@ func TestResolvePlayV5VideoTabRecovery(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if registers != 1 || posts != 4 || gets != 4 {
-		t.Fatalf("registers=%d posts=%d gets=%d; fallback must reuse the identity", registers, posts, gets)
+	if registers != 1 || posts != 1 || gets != 4 {
+		t.Fatalf("registers=%d posts=%d gets=%d; empty v5_post should cool down while healthy v5_tab reuses the identity", registers, posts, gets)
 	}
 }
 

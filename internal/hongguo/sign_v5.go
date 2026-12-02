@@ -27,14 +27,53 @@ const mobileLicense = "646637794"
 var mobileMagic = unhex("2d4b4fca49750d433fb5ae2c226dcc56")
 var mobileSignKey = unhex("b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d")
 
+func primaryMobileVideoAPI(pb PlaybackProfile) string {
+	if pb.PreloadVideoAPI != "" {
+		return pb.PreloadVideoAPI
+	}
+	return pb.MobileVideoAPI
+}
+
+func isMobileV5PlaybackAPI(api string, pb PlaybackProfile) bool {
+	if api == mobileVideoAPI || api == pb.MobileVideoAPI || (pb.PreloadVideoAPI != "" && api == pb.PreloadVideoAPI) {
+		return true
+	}
+	u, err := url.Parse(api)
+	if err != nil {
+		return false
+	}
+	return u.Path == "/novel/player/multi_video_model/player/v1" || u.Path == "/novel/player/multi_video_model/preload/v1"
+}
+
+func replaceURLHost(rawURL, host string) string {
+	if host == "" {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return rawURL
+	}
+	u.Host = host
+	return u.String()
+}
+
 func mobileVideoPayload(vid string) []byte {
 	pb := activeProfile().raw.Playback
+	return mobileVideoPayloadForAPI(vid, primaryMobileVideoAPI(pb))
+}
+
+func mobileVideoPayloadForAPI(vid, api string) []byte {
+	pb := activeProfile().raw.Playback
+	scene := "player"
+	if strings.Contains(api, "/preload/") {
+		scene = "preload"
+	}
 	body, _ := json.Marshal(map[string]any{
 		"biz_param": map[string]any{"detail_page_version": 0, "device_level": pb.MobileDeviceLevel,
 			"disable_digg_stat": false, "disable_video_relate_book": false,
 			"need_all_video_definition": true, "need_mp4_align": false,
 			"use_os_player": false, "use_server_dns": false, "video_platform": 1024},
-		"mixed_video_id_map": map[string]any{"1004": []string{vid}}, "dr_scene": "player",
+		"mixed_video_id_map": map[string]any{"1004": []string{vid}}, "dr_scene": scene,
 	})
 	return body
 }
@@ -42,6 +81,10 @@ func mobileVideoPayload(vid string) []byte {
 // Compress before signing: the server verifies the transmitted gzip bytes.
 // Only the ticket is adjusted to select supported v5 digest branch 12.
 func signedMobileRequest(ctx context.Context, payload []byte, dev *device, now time.Time) (*http.Request, error) {
+	return signedMobileRequestURL(ctx, primaryMobileVideoAPI(activeProfile().raw.Playback), payload, dev, now)
+}
+
+func signedMobileRequestURL(ctx context.Context, api string, payload []byte, dev *device, now time.Time) (*http.Request, error) {
 	var compressed bytes.Buffer
 	zw := gzip.NewWriter(&compressed)
 	if _, err := zw.Write(payload); err != nil {
@@ -51,19 +94,27 @@ func signedMobileRequest(ctx context.Context, payload []byte, dev *device, now t
 		return nil, err
 	}
 	body := compressed.Bytes()
-	return signedMobileAPIRequest(ctx, http.MethodPost, activeProfile().raw.Playback.MobileVideoAPI, nil, body, dev, now)
+	return signedMobileAPIRequest(ctx, http.MethodPost, api, nil, body, dev, now)
 }
 
 func signedMobileTabRequest(ctx context.Context, vid string, dev *device, now time.Time) (*http.Request, error) {
+	return signedMobileTabRequestHost(ctx, vid, "", dev, now)
+}
+
+func signedMobileTabRequestHost(ctx context.Context, vid, host string, dev *device, now time.Time) (*http.Request, error) {
 	pb := activeProfile().raw.Playback
 	params := url.Values{
 		"video_id": {vid}, "video_id_type": {"0"}, "device_level": {strconv.Itoa(pb.MobileDeviceLevel)},
 		"need_all_video_definition": {"1"}, "need_mp4_align": {"0"}, "use_os_player": {"0"},
 		"video_platform": {"1024"}, "source": {"0"}, "from_video_id": {""},
 	}
+	target := pb.TabVideoAPI
+	if host != "" {
+		target = replaceURLHost(target, host)
+	}
 	// V5 GET signs MD5(empty), whereas the older SDK profile signs zeroes.
 	// Keep this non-nil even though no request body or body headers are sent.
-	req, err := signedMobileAPIRequest(ctx, http.MethodGet, pb.TabVideoAPI, params, []byte{}, dev, now)
+	req, err := signedMobileAPIRequest(ctx, http.MethodGet, target, params, []byte{}, dev, now)
 	if err == nil {
 		req.Header.Set("User-Agent", strings.Replace(pb.VideoUA, "71332", "73932", 1))
 	}
@@ -78,6 +129,16 @@ func signedMobileAPIRequest(ctx context.Context, method, api string, params url.
 		"version_name": {pb.MobileVersionName}, "channel": {pb.MobileChannel}, "device_platform": {"android"},
 		"device_type": {pb.MobileDeviceType}, "os_version": {pb.MobileOSVersion}, "update_version_code": {pb.MobileVersionCode},
 		"iid": {dev.IID}, "cdid": {dev.CDID}, "device_id": {dev.DeviceID}}
+	if pb.MobileChannel == "update_64" {
+		q.Set("manifest_version_code", pb.MobileVersionCode)
+		q.Set("os", "android")
+		q.Set("ssmix", "a")
+		q.Set("device_brand", firstNonEmpty(pb.Register.DeviceBrand, "Redmi"))
+		q.Set("os_api", "36")
+		q.Set("ac", "wifi")
+		q.Set("language", "zh")
+		q.Set("host_abi", "arm64-v8a")
+	}
 	for k, values := range params {
 		q[k] = append([]string(nil), values...)
 	}
@@ -119,6 +180,13 @@ func signedMobileAPIRequest(ctx context.Context, method, api string, params url.
 	return nil, errors.New("无法生成播放请求签名")
 }
 
+func v5DeviceToken(nonce string) string {
+	if len(nonce) == 25 && strings.HasPrefix(nonce, "A") {
+		return nonce
+	}
+	return "A" + (nonce + "AAAAAAAAAAAAAAAAAAAAAAAA")[:24]
+}
+
 func buildMobileMedusa(query string, body []byte, ts uint32, dev *device, nonce string, started int64, nextRandom func() uint32) string {
 	prof := activeProfile()
 	pb := prof.raw.Playback
@@ -126,15 +194,40 @@ func buildMobileMedusa(query string, body []byte, ts uint32, dev *device, nonce 
 	bh := signingBodyHash(body)
 	qh := sm3([]byte(query))
 	f13 := hashF13Profile(qh, bh[:], ts, true)
-	flags := make([]byte, 8)
-	deviceInfo := proto(sf(1, 1), sf(2, 2), sf(3, "8662"), sf(4, dev.DeviceID),
-		sf(5, nonce), sf(6, "!noperm!"), sf(12, "Asia/Shanghai,8"), sf(13, "zh_CN"),
-		sf(22, pb.MobileOSVersion), sf(25, started), sf(30, pb.MobileDeviceType), sf(31, "HONOR"), sf(32, pb.MobileDeviceType), sf(34, "HONOR"))
-	env := proto(sf(6, m5.EnvVersion), sf(8, pb.MobileChannel), sf(12, deviceInfo), sf(14, pb.MobileVersionName))
+	flags := unhex("4480000000000000")
+	deviceToken := v5DeviceToken(nonce)
+	brand := "HONOR"
+	if pb.MobileChannel == "update_64" || pb.MobileDeviceType == pb.Register.DeviceModel {
+		brand = firstNonEmpty(pb.Register.DeviceBrand, "Redmi")
+	}
+	envLaunch := int(uint64(nextRandom())*21>>32) + 100
+	envPID := int(uint64(nextRandom())*2000>>32) + 10001
+	deviceInfo := proto(
+		sf(1, 1), sf(2, 2), sf(3, "8662"), sf(4, dev.DeviceID),
+		sf(5, deviceToken), sf(6, "!noperm!"),
+		sf(7, -888888), sf(8, -888888), sf(9, 3), sf(10, -888888),
+		sf(11, "!notset!"), sf(12, "Asia/Shanghai,8"), sf(13, "zh_CN"), sf(14, 4),
+		sf(16, float32(0)), sf(17, float32(0)), sf(18, float32(0)),
+		sf(19, float32(0)), sf(20, float32(0)), sf(21, float32(0)),
+		sf(22, pb.MobileOSVersion), sf(23, 41), sf(24, 36),
+		sf(25, started), sf(26, started), sf(27, started), sf(28, int64(ts)*1000),
+		sf(29, -1), sf(30, pb.MobileDeviceType), sf(31, brand),
+		sf(32, pb.MobileDeviceType), sf(33, pb.MobileDeviceType),
+		sf(34, brand), sf(35, brand), sf(36, brand), sf(38, 31),
+	)
+	env := proto(
+		sf(1, envLaunch), sf(2, 247235599), sf(3, 247235596),
+		sf(5, 7), sf(6, m5.EnvVersion), sf(7, envPID),
+		sf(8, pb.MobileChannel), sf(12, deviceInfo),
+		sf(13, proto(sf(1, ts), sf(2, -2), sf(4, 200))),
+		sf(14, pb.MobileVersionName),
+	)
 	message := proto(sf(1, prof.magic), sf(2, 5), sf(3, nextRandom()), sf(4, "8662"),
 		sf(5, dev.DeviceID), sf(6, m5.License), sf(7, pb.MobileVersionName), sf(8, m5.SDKVersion),
 		sf(9, m5.SDKCode), sf(10, flags), sf(12, ts), sf(13, f13), sf(14, qh[:6]),
-		sf(15, proto(sf(1, 1), sf(2, 1), sf(3, 1), sf(5, 1))), sf(17, ts), sf(20, "none"), sf(21, m5.MobileField21State), sf(23, env),
+		sf(15, proto(sf(1, 305), sf(2, 4), sf(3, 694367), sf(5, 1621072674))),
+		sf(16, deviceToken),
+		sf(17, ts), sf(20, "none"), sf(21, m5.MobileField21State), sf(23, env),
 		sf(24, m5.MobileStateJSON))
 	random := nextRandom()
 	hash := sm3(join(prof.signKey, le32(random), prof.signKey))

@@ -134,6 +134,8 @@ type app struct {
 	// Hot-updatable protocol policy status and optional remote signer inputs.
 	protocolStatus   hongguo.ProtocolStatus
 	protocolChecking bool
+	pendingProtocol  *protocolUpdate
+	protocolUpdating bool
 	signerURL        string
 	signerToken      string
 
@@ -683,11 +685,22 @@ func main() {
 	// The danmaku API hands each anonymous identity its own subset: keep one.
 	hongguo.DanmakuIdentityFile = filepath.Join(configDir(), "danmaku-device.json")
 	hongguo.SetOpenhongguoProfileFile(filepath.Join(configDir(), "openhongguo-device.json"))
+	var a *app
 	hongguo.InitProtocol(hongguo.ProtocolOptions{
 		CacheDir:   configDir(),
 		AppVersion: mygo.App.Version(),
+		OnUpdate: func(st hongguo.ProtocolStatus) {
+			if a != nil && a.win != nil {
+				a.win.Update(func() {
+					a.protocolStatus = st
+					if a.pendingProtocol != nil && a.pendingProtocol.Version == st.Version {
+						a.pendingProtocol = nil
+					}
+				})
+			}
+		},
 	})
-	a := newApp()
+	a = newApp()
 	if a.signerURL != "" {
 		_ = hongguo.SetSignerConfig(a.signerURL, a.signerToken)
 	}
@@ -731,13 +744,7 @@ func main() {
 		}
 		a.watchUpdates()
 		a.checkForUpdateOnLaunch()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			if st, err := hongguo.RefreshProtocol(ctx); err == nil {
-				win.Update(func() { a.protocolStatus = st })
-			}
-		}()
+		a.checkForProtocolUpdateOnLaunch()
 		if onReady != nil {
 			onReady(a)
 		}

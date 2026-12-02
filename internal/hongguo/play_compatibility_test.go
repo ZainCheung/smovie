@@ -77,7 +77,7 @@ func TestResolvePlayNegotiatesHEVCFromByteVC2Model(t *testing.T) {
 			t.Fatal("lost same-rendition backup")
 		}
 	}
-	if registers != 1 || posts != 2 || tabs != 2 || infos != 2 {
+	if registers != 1 || posts != 1 || tabs != 2 || infos != 2 {
 		t.Fatalf("registers=%d posts=%d tabs=%d infos=%d", registers, posts, tabs, infos)
 	}
 }

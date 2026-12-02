@@ -12,6 +12,8 @@ import (
 	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/plugins/updater/native"
 	"github.com/egoist/mygo/ui"
+
+	"smovie/internal/hongguo"
 )
 
 // The update window's icon: the app's, at the size the window shows.
@@ -26,6 +28,13 @@ type appUpdate struct {
 	Install func(ctx context.Context, progress func(downloaded, total int64)) error
 }
 
+// protocolUpdate represents a verified remote playback protocol update that
+// can be applied live without restarting the app.
+type protocolUpdate struct {
+	Version string
+	Apply   func() (hongguo.ProtocolStatus, error)
+}
+
 // Replaceable in tests.
 var (
 	updaterEnabled = func() bool { return mygo.Updater.Enabled() }
@@ -37,6 +46,16 @@ var (
 		return &appUpdate{
 			Version: up.Version,
 			Install: up.Install,
+		}, nil
+	}
+	checkProtocolUpdate = func(ctx context.Context) (*protocolUpdate, error) {
+		up, err := hongguo.CheckProtocolUpdate(ctx)
+		if err != nil || up == nil {
+			return nil, err
+		}
+		return &protocolUpdate{
+			Version: up.Version,
+			Apply:   up.Apply,
 		}, nil
 	}
 	relaunchApp = func() { mygo.App.Relaunch() }
@@ -226,6 +245,110 @@ func (a *app) navUpdateButton(c *ui.Context) {
 	}
 	if btn.Clicked() {
 		a.startUpdateInstall()
+	}
+}
+
+// checkForProtocolUpdateOnLaunch checks for a newer signed protocol policy
+// once in the background when the app opens. When a newer policy is available,
+// the top-bar protocol update button appears so the user can apply it live
+// without restarting.
+func (a *app) checkForProtocolUpdateOnLaunch() {
+	win := a.win
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		up, err := checkProtocolUpdate(ctx)
+		if err != nil || up == nil {
+			return
+		}
+		apply := func() {
+			if a.protocolStatus.Version == up.Version {
+				return
+			}
+			a.pendingProtocol = up
+		}
+		if win != nil {
+			win.Update(apply)
+		} else {
+			apply()
+		}
+	}()
+}
+
+// startProtocolUpdate applies the pending protocol policy in the background
+// and activates it immediately without restarting the app.
+func (a *app) startProtocolUpdate() {
+	if a.protocolUpdating || a.pendingProtocol == nil || a.pendingProtocol.Apply == nil {
+		return
+	}
+	up := a.pendingProtocol
+	a.protocolUpdating = true
+	win := a.win
+	go func() {
+		st, err := up.Apply()
+		finish := func() {
+			a.protocolUpdating = false
+			if err != nil {
+				a.protocolStatus = st
+				a.pendingToast = "取源策略更新失败，请稍后重试"
+				return
+			}
+			a.protocolStatus = st
+			a.pendingProtocol = nil
+			ver := st.Version
+			if ver == "" {
+				ver = up.Version
+			}
+			if ver != "" {
+				a.pendingToast = "取源策略已更新至 " + ver + "（无需重启）"
+			} else {
+				a.pendingToast = "取源策略已更新（无需重启）"
+			}
+		}
+		if win != nil {
+			win.Update(finish)
+		} else {
+			finish()
+		}
+	}()
+}
+
+// navProtocolUpdateButton mirrors navUpdateButton for hot-updatable playback
+// protocol policies: a refresh icon at rest, morphing into a red "更新策略"
+// pill on hover, and applying live without relaunching the app.
+func (a *app) navProtocolUpdateButton(c *ui.Context) {
+	if a.pendingProtocol == nil && !a.protocolUpdating {
+		return
+	}
+	if a.protocolUpdating {
+		btn := ui.ButtonBase(c.Key("nav-protocol-update")).Size(32, 32).Radius(16).Center().
+			Disabled(true).Label("正在更新策略").Tooltip("正在更新取源策略…")
+		btn.Background(withAlpha(colorRed, 48)).Border(1, withAlpha(colorRed, 140))
+		btn.Children(func() {
+			ui.Spinner(c).FontSize(16).TextColor(colorWhite).Label("正在更新策略")
+		})
+		return
+	}
+
+	tip := "更新取源策略（无需重启）"
+	if a.pendingProtocol.Version != "" {
+		tip = "更新取源策略到 " + a.pendingProtocol.Version + "（无需重启）"
+	}
+	btn := ui.ButtonBase(c.Key("nav-protocol-update")).Height(32).Radius(16).Center().Label("更新策略").Tooltip(tip)
+	hover := btn.Hovered()
+	if hover {
+		btn.Padding(0, 14).Background(colorRed)
+		btn.Children(func() {
+			ui.Text(c, "更新策略").FontSize(13).FontWeight(700).TextColor(colorWhite).SingleLine()
+		})
+	} else {
+		btn.Width(32).Background(withAlpha(colorWhite, 22))
+		btn.Children(func() {
+			ui.Icon(c, iconRefresh).Size(18, 18).TextColor(colorWhite)
+		})
+	}
+	if btn.Clicked() {
+		a.startProtocolUpdate()
 	}
 }
 

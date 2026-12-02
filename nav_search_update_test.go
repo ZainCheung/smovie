@@ -246,3 +246,144 @@ func TestNavUpdateButtonDownloadFailureRecovers(t *testing.T) {
 		t.Fatal("expected failure toast message to be queued")
 	}
 }
+
+func TestNavProtocolUpdateButtonLifecycleWithoutRelaunch(t *testing.T) {
+	oldCheck, oldRelaunch := checkProtocolUpdate, relaunchApp
+	t.Cleanup(func() {
+		checkProtocolUpdate, relaunchApp = oldCheck, oldRelaunch
+	})
+
+	applyStarted := make(chan struct{})
+	applyProceed := make(chan struct{})
+	var relaunched atomic.Bool
+
+	checkProtocolUpdate = func(ctx context.Context) (*protocolUpdate, error) {
+		return &protocolUpdate{
+			Version: "2026.12.03-1",
+			Apply: func() (hongguo.ProtocolStatus, error) {
+				close(applyStarted)
+				<-applyProceed
+				return hongguo.ProtocolStatus{Version: "2026.12.03-1", Source: "remote"}, nil
+			},
+		}, nil
+	}
+	relaunchApp = func() { relaunched.Store(true) }
+
+	a := newTestUIApp(t)
+	a.checkForProtocolUpdateOnLaunch()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for a.pendingProtocol == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if a.pendingProtocol == nil || a.pendingProtocol.Version != "2026.12.03-1" {
+		t.Fatalf("expected launch check to populate pendingProtocol, got %+v", a.pendingProtocol)
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		c.SetTheme(a.theme)
+		ui.Box(c).Fill().Children(func() {
+			a.navBar(c, 0)
+		})
+	}, 1280, 160)
+	tt.Frame()
+
+	btnRect, ok := tt.Find("更新策略")
+	if !ok {
+		t.Fatal("protocol update button not found after update became available")
+	}
+	searchRect, _ := tt.Find("搜索")
+	if !(btnRect.X < searchRect.X) {
+		t.Fatalf("protocol update button must appear before search: btn=%+v search=%+v", btnRect, searchRect)
+	}
+	countText := func(target string) int {
+		n := 0
+		for _, s := range tt.Texts() {
+			if s == target {
+				n++
+			}
+		}
+		return n
+	}
+	if btnRect.W != 32 || countText("更新策略") != 1 {
+		t.Fatalf("expected 32px icon-only button at rest, got rect=%+v texts=%v", btnRect, tt.Texts())
+	}
+
+	// Hover expands into text pill "更新策略".
+	tt.Move(btnRect.X+btnRect.W/2, btnRect.Y+btnRect.H/2)
+	tt.Frame()
+	hoveredRect, _ := tt.Find("更新策略")
+	if hoveredRect.W <= 32 || countText("更新策略") < 2 {
+		t.Fatalf("expected hovered protocol button to expand into pill '更新策略', rect=%+v texts=%v", hoveredRect, tt.Texts())
+	}
+
+	// Clicking applies in background and shows spinner.
+	tt.ClickAt(hoveredRect.X+hoveredRect.W/2, hoveredRect.Y+hoveredRect.H/2)
+	tt.Frame()
+	select {
+	case <-applyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for protocol update apply to start")
+	}
+	if !a.protocolUpdating {
+		t.Fatal("expected protocolUpdating=true while applying")
+	}
+	if _, ok := tt.Find("正在更新策略"); !ok {
+		t.Fatalf("expected spinner while applying protocol update, texts=%v", tt.Texts())
+	}
+
+	// Completing applies live without relaunching the app and hides the button.
+	close(applyProceed)
+	deadline = time.Now().Add(2 * time.Second)
+	for (a.protocolUpdating || a.pendingProtocol != nil) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+	if a.protocolUpdating || a.pendingProtocol != nil {
+		t.Fatalf("expected protocol update state cleared after apply, updating=%v pending=%+v", a.protocolUpdating, a.pendingProtocol)
+	}
+	if a.protocolStatus.Version != "2026.12.03-1" || a.protocolStatus.Source != "remote" {
+		t.Fatalf("unexpected protocolStatus after apply: %+v", a.protocolStatus)
+	}
+	if relaunched.Load() {
+		t.Fatal("protocol update must apply live without relaunching the app")
+	}
+	if _, ok := tt.Find("更新策略"); ok {
+		t.Fatal("protocol update button should disappear after applying")
+	}
+	if a.pendingToast == "" {
+		t.Fatal("expected toast confirming live protocol update")
+	}
+}
+
+func TestNavProtocolUpdateFailureRecovers(t *testing.T) {
+	a := newTestUIApp(t)
+	done := make(chan struct{})
+	a.pendingProtocol = &protocolUpdate{
+		Version: "2026.12.03-1",
+		Apply: func() (hongguo.ProtocolStatus, error) {
+			defer close(done)
+			return a.protocolStatus, errors.New("disk full")
+		},
+	}
+
+	a.startProtocolUpdate()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for failed protocol apply")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for a.protocolUpdating && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if a.protocolUpdating {
+		t.Fatal("expected protocolUpdating to reset after failure")
+	}
+	if a.pendingProtocol == nil {
+		t.Fatal("expected pendingProtocol preserved so user can retry")
+	}
+	if a.pendingToast == "" {
+		t.Fatal("expected failure toast message")
+	}
+}
