@@ -123,6 +123,19 @@ var (
 	vidPattern      = regexp.MustCompile(`^\d{1,30}$`)
 )
 
+type httpStatusError struct {
+	Code int
+}
+
+func (e httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d", e.Code)
+}
+
+func isHTTPNotFound(err error) bool {
+	var se httpStatusError
+	return errors.As(err, &se) && se.Code == http.StatusNotFound
+}
+
 func get(ctx context.Context, rawURL string, accept string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -145,7 +158,7 @@ func get(ctx context.Context, rawURL string, accept string) ([]byte, error) {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+		return nil, httpStatusError{Code: res.StatusCode}
 	}
 	return io.ReadAll(io.LimitReader(res.Body, 16<<20))
 }
@@ -313,6 +326,7 @@ func Episodes(ctx context.Context, seriesID string) (*Detail, error) {
 	var lastErr error
 	if isOpenhongguoBackupEnabled() {
 		if d, err := episodesViaOpenhongguo(ctx, seriesID); err == nil {
+			rememberSeriesVIDs(seriesID, d.VIDs)
 			return d, nil
 		} else {
 			if errors.Is(err, ErrNotReleased) {
@@ -325,6 +339,7 @@ func Episodes(ctx context.Context, seriesID string) (*Detail, error) {
 		}
 	}
 	if d, err := episodesViaAppVideoDetail(ctx, seriesID); err == nil {
+		rememberSeriesVIDs(seriesID, d.VIDs)
 		return d, nil
 	} else {
 		if errors.Is(err, ErrNotReleased) {
@@ -336,6 +351,7 @@ func Episodes(ctx context.Context, seriesID string) (*Detail, error) {
 		lastErr = err
 	}
 	if d, err := episodesViaAppPreload(ctx, seriesID); err == nil {
+		rememberSeriesVIDs(seriesID, d.VIDs)
 		return d, nil
 	} else {
 		if errors.Is(err, ErrNotReleased) {
@@ -352,6 +368,7 @@ func Episodes(ctx context.Context, seriesID string) (*Detail, error) {
 	} {
 		d, err := episodesFrom(ctx, u, seriesID)
 		if err == nil {
+			rememberSeriesVIDs(seriesID, d.VIDs)
 			return d, nil
 		}
 		if ctx.Err() != nil {

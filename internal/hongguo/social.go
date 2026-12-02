@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,15 +38,16 @@ type Celebrity struct {
 // SeriesInfo is what a series' public page tells of it beyond its
 // episodes: its standing and the comments on it.
 type SeriesInfo struct {
-	Rating      float64 // out of 10, 0 when unknown
-	RatingCount int
-	Likes       int
-	Favorites   int
-	Heat        string // "3892万热度"
-	FirstShown  time.Time
-	Tags        []string
-	Cast        []Celebrity
-	Reviews     Reviews
+	Rating        float64 // out of 10, 0 when unknown
+	RatingCount   int
+	Likes         int
+	Favorites     int
+	Heat          string // "3892万热度"
+	FirstShown    time.Time
+	Tags          []string
+	Cast          []Celebrity
+	Reviews       Reviews
+	EpisodeTokens []string // website's v1_ player tokens for the leading public episodes
 }
 
 // EpisodeInfo is what an episode's public page tells of it.
@@ -56,6 +59,75 @@ type EpisodeInfo struct {
 // ErrLocked tells that the site shows nothing of an episode, past those
 // it lets anyone watch.
 var ErrLocked = errors.New("官网未开放本集评论")
+
+var (
+	episodeTokenPattern = regexp.MustCompile(`^(?:\d{1,30}|v1_[A-Za-z0-9_-]{8,128})$`)
+
+	socialCacheMu    sync.RWMutex
+	seriesVIDCache   = map[string][]string{}
+	seriesTokenCache = map[string][]string{}
+)
+
+const maxSocialCacheEntries = 256
+
+func isObfuscatedEpisodeToken(s string) bool {
+	return strings.HasPrefix(s, "v1_") && episodeTokenPattern.MatchString(s)
+}
+
+func rememberSeriesVIDs(seriesID string, vids []string) {
+	if seriesID == "" || len(vids) == 0 {
+		return
+	}
+	cp := append([]string(nil), vids...)
+	socialCacheMu.Lock()
+	if len(seriesVIDCache) >= maxSocialCacheEntries {
+		clear(seriesVIDCache)
+	}
+	seriesVIDCache[seriesID] = cp
+	socialCacheMu.Unlock()
+}
+
+func lookupSeriesVIDIndex(seriesID, vid string) int {
+	socialCacheMu.RLock()
+	vids := seriesVIDCache[seriesID]
+	socialCacheMu.RUnlock()
+	for i, v := range vids {
+		if v == vid {
+			return i
+		}
+	}
+	return -1
+}
+
+func rememberSeriesTokens(seriesID string, tokens []string) {
+	if seriesID == "" {
+		return
+	}
+	cp := append([]string(nil), tokens...)
+	socialCacheMu.Lock()
+	if len(seriesTokenCache) >= maxSocialCacheEntries {
+		clear(seriesTokenCache)
+	}
+	seriesTokenCache[seriesID] = cp
+	socialCacheMu.Unlock()
+}
+
+func lookupSeriesTokens(seriesID string) ([]string, bool) {
+	socialCacheMu.RLock()
+	tokens, ok := seriesTokenCache[seriesID]
+	socialCacheMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	return append([]string(nil), tokens...), true
+}
+
+func resetSocialCaches() {
+	socialCacheMu.Lock()
+	clear(seriesVIDCache)
+	clear(seriesTokenCache)
+	socialCacheMu.Unlock()
+}
 
 type flexFloat float64
 
@@ -130,6 +202,9 @@ func Info(ctx context.Context, seriesID string) (*SeriesInfo, error) {
 	}
 	html, err := get(ctx, SiteOrigin+"/detail?series_id="+seriesID, "text/html")
 	if err != nil {
+		if isHTTPNotFound(err) {
+			return nil, errors.New("官网暂未收录该剧评论")
+		}
 		return nil, err
 	}
 	var router struct {
@@ -138,6 +213,7 @@ func Info(ctx context.Context, seriesID string) (*SeriesInfo, error) {
 				SeriesDetail struct {
 					SeriesID    string   `json:"series_id"`
 					Tags        []string `json:"tags"`
+					VIDList     []string `json:"vid_list"`
 					FirstShown  flexInt  `json:"first_visible_time"`
 					Celebrities []struct {
 						Nickname string `json:"nickname"`
@@ -163,10 +239,18 @@ func Info(ctx context.Context, seriesID string) (*SeriesInfo, error) {
 	if p == nil || p.SeriesDetail.SeriesID != seriesID {
 		return nil, errors.New("页面未找到剧集信息")
 	}
+	var tokens []string
+	for _, rawToken := range p.SeriesDetail.VIDList {
+		tok := strings.TrimSpace(rawToken)
+		if episodeTokenPattern.MatchString(tok) {
+			tokens = append(tokens, tok)
+		}
+	}
+	rememberSeriesTokens(seriesID, tokens)
 	s := p.Social
 	info := &SeriesInfo{Rating: float64(s.Rating), RatingCount: int(s.RatingCount), Likes: int(s.Likes),
 		Favorites: int(s.Favorites), Heat: strings.TrimSpace(s.Heat.Text), Tags: p.SeriesDetail.Tags,
-		Reviews: s.Reviews.reviews()}
+		Reviews: s.Reviews.reviews(), EpisodeTokens: tokens}
 	if t := int64(p.SeriesDetail.FirstShown); t > 0 {
 		info.FirstShown = time.Unix(t, 0)
 	}
@@ -181,11 +265,59 @@ func Info(ctx context.Context, seriesID string) (*SeriesInfo, error) {
 // Episode loads an episode's likes and comments from its public page. It
 // returns ErrLocked for the episodes the site does not show.
 func Episode(ctx context.Context, seriesID, vid string) (*EpisodeInfo, error) {
-	if !seriesIDPattern.MatchString(seriesID) || !vidPattern.MatchString(vid) {
+	return EpisodeAt(ctx, seriesID, -1, vid)
+}
+
+// EpisodeAt loads an episode's likes and comments from its public page using
+// the website's obfuscated v1_ player token for episodeIndex (0-based) when
+// available, falling back to vid directly. Episodes beyond the site's preview
+// window return ErrLocked instead of surfacing HTTP 404.
+func EpisodeAt(ctx context.Context, seriesID string, episodeIndex int, vid string) (*EpisodeInfo, error) {
+	if !seriesIDPattern.MatchString(seriesID) {
 		return nil, errors.New("剧集编号无效")
 	}
-	html, err := get(ctx, SiteOrigin+"/player/"+seriesID+"/"+vid, "text/html")
+	vid = strings.TrimSpace(vid)
+	if vid != "" && !episodeTokenPattern.MatchString(vid) {
+		return nil, errors.New("剧集编号无效")
+	}
+	if vid == "" && episodeIndex < 0 {
+		return nil, errors.New("剧集编号无效")
+	}
+	if isObfuscatedEpisodeToken(vid) {
+		return fetchEpisodePage(ctx, seriesID, vid)
+	}
+
+	idx := episodeIndex
+	if idx < 0 && vid != "" {
+		idx = lookupSeriesVIDIndex(seriesID, vid)
+	}
+	if idx >= 0 {
+		tokens, ok := lookupSeriesTokens(seriesID)
+		if !ok {
+			if info, err := Info(ctx, seriesID); err == nil {
+				tokens, ok = info.EpisodeTokens, true
+			}
+		}
+		if ok && len(tokens) > 0 {
+			if idx >= len(tokens) {
+				return nil, ErrLocked
+			}
+			return fetchEpisodePage(ctx, seriesID, tokens[idx])
+		}
+	}
+
+	if vid == "" {
+		return nil, ErrLocked
+	}
+	return fetchEpisodePage(ctx, seriesID, vid)
+}
+
+func fetchEpisodePage(ctx context.Context, seriesID, token string) (*EpisodeInfo, error) {
+	html, err := get(ctx, SiteOrigin+"/player/"+seriesID+"/"+token, "text/html")
 	if err != nil {
+		if isHTTPNotFound(err) {
+			return nil, ErrLocked
+		}
 		return nil, err
 	}
 	var router struct {
@@ -218,7 +350,7 @@ func Episode(ctx context.Context, seriesID, vid string) (*EpisodeInfo, error) {
 		return nil, errors.New("页面未找到分集信息")
 	}
 	// A locked episode sends to the first one, with pc_locked_episode.
-	if data.VID != vid || data.Social == nil {
+	if data.VID != token || data.Social == nil {
 		return nil, ErrLocked
 	}
 	return &EpisodeInfo{Likes: int(data.Social.Likes), Reviews: data.Social.Reviews.reviews()}, nil

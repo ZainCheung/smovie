@@ -43,6 +43,7 @@ func (f *feed) more() bool { return !f.loading && f.page < f.totalPages }
 
 type app struct {
 	win    *mygo.Window
+	winCtl *windowControls
 	player *mygo.WebView
 	server *mediaServer
 	lib    *library
@@ -711,22 +712,36 @@ func main() {
 	a.server = srv
 	srv.hostFS.Store(a.hostFullScreen())
 	a.useUpdates()
+	// The app uses a fixed dark streaming UI; lock the native appearance to dark
+	// so Windows title bars/borders, menus, and embedded web views match it even
+	// when the OS is in light mode.
+	mygo.Theme.SetSource(mygo.ThemeDark)
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:           "红果短剧",
-			Width:           1280,
-			Height:          820,
-			MinWidth:        900,
-			MinHeight:       600,
-			StateKey:        "main",
-			TitleBarStyle:   mygo.TitleBarHiddenInset,
-			TitleBarHeight:  navHeight,
-			BackgroundColor: "#141414",
-			Content:         ui.View(a.view),
+			Title:             "红果短剧",
+			Width:             1280,
+			Height:            820,
+			MinWidth:          900,
+			MinHeight:         600,
+			StateKey:          "main",
+			TitleBarStyle:     mygo.TitleBarHiddenInset,
+			TitleBarHeight:    navHeight,
+			HideWindowButtons: useCustomWindowControls(),
+			BackgroundColor:   "#141414",
+			Content:           ui.View(a.view),
 		})
 		win := a.win
+		win.SetWindowButtonsTheme(mygo.ThemeDark)
+		win.OnMaximize(func() { win.Invalidate() })
+		win.OnUnmaximize(func() { win.Invalidate() })
+		win.OnEnterFullScreen(func() { win.Invalidate() })
 		// Leaving full screen by the system's means, such as F11, leaves the player's too.
-		win.OnLeaveFullScreen(func() { win.Update(func() { a.setPlayerFull(false) }) })
+		win.OnLeaveFullScreen(func() {
+			win.Update(func() {
+				a.setPlayerFull(false)
+				win.Invalidate()
+			})
+		})
 		a.images = newImageCache(win.Invalidate)
 		a.player, err = a.win.NewWebView(mygo.WebViewOptions{
 			BackgroundColor: "#000000",

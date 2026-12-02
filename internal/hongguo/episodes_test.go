@@ -255,6 +255,8 @@ func TestEpisodesSiteFallbackRejectsObfuscatedAndTruncatedPreview(t *testing.T) 
 }
 
 func TestEpisodeSocialReturnsErrLockedForLayoutOnlyPage(t *testing.T) {
+	resetSocialCaches()
+	t.Cleanup(resetSocialCaches)
 	oldSite := siteClient
 	t.Cleanup(func() { siteClient = oldSite })
 
@@ -265,6 +267,55 @@ func TestEpisodeSocialReturnsErrLockedForLayoutOnlyPage(t *testing.T) {
 	_, err := Episode(context.Background(), "7503745441910017049", "7503780574541122622")
 	if err != ErrLocked {
 		t.Fatalf("expected ErrLocked for layout-only numeric vid page, got %v", err)
+	}
+}
+
+func TestEpisodeSocialResolvesObfuscatedTokenAndHandles404(t *testing.T) {
+	resetSocialCaches()
+	t.Cleanup(resetSocialCaches)
+	oldSite := siteClient
+	t.Cleanup(func() { siteClient = oldSite })
+
+	const (
+		sid  = "7503745441910017049"
+		tok1 = "v1_quDUJvnJ7_q39OqCHX35KElwS8g"
+		tok2 = "v1_ah-ettTpIyvkFO0RXU9DDVBmetc"
+	)
+
+	var paths []string
+	siteClient = &http.Client{Transport: signingTransport(func(req *http.Request) (*http.Response, error) {
+		paths = append(paths, req.URL.Path)
+		switch req.URL.Path {
+		case "/detail":
+			return htmlResponse(`<script>window._ROUTER_DATA = {"loaderData":{"detail_page":{"seriesDetail":{"series_id":"` + sid + `","vid_list":["` + tok1 + `","` + tok2 + `"]},"seriesSocialInfo":{"reviews":{"total_count":10,"reviews":[{"user_name":"观众","content":"好看"}]}}}}};</script>`), nil
+		case "/player/" + sid + "/" + tok2:
+			return htmlResponse(`<script>window._ROUTER_DATA = {"loaderData":{"player_(series_id)/(vid)/page":{"series_id":"` + sid + `","vid":"` + tok2 + `","episodeSocialInfo":{"episode_like_count":"177576","reviews":{"total_count":8086,"reviews":[{"user_name":"用户A","content":"第2集真好看"}]}}}}};</script>`), nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("404"))}, nil
+		}
+	})}
+
+	ep, err := EpisodeAt(context.Background(), sid, 1, "7503780577347128382")
+	if err != nil {
+		t.Fatalf("expected episode 2 comments via v1 token, got err=%v", err)
+	}
+	if ep.Likes != 177576 || ep.Reviews.Total != 8086 || len(ep.Reviews.Items) != 1 || ep.Reviews.Items[0].Content != "第2集真好看" {
+		t.Fatalf("unexpected episode info: %+v", ep)
+	}
+
+	// Episode beyond the site's preview vid_list returns ErrLocked without requesting a 404 URL.
+	before := len(paths)
+	if _, err := EpisodeAt(context.Background(), sid, 5, "7503780627729108030"); err != ErrLocked {
+		t.Fatalf("expected ErrLocked beyond preview tokens, got %v", err)
+	}
+	if len(paths) != before {
+		t.Fatalf("expected cached token check to avoid extra HTTP requests, got paths=%v", paths)
+	}
+
+	// Direct numeric player 404 (without token mapping) also resolves cleanly to ErrLocked.
+	resetSocialCaches()
+	if _, err := Episode(context.Background(), sid, "7503780577347128382"); err != ErrLocked {
+		t.Fatalf("expected ErrLocked for 404 player page, got %v", err)
 	}
 }
 

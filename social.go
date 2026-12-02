@@ -52,12 +52,34 @@ func (a *app) episodeInfo(seriesID, vid string) *loaded[hongguo.EpisodeInfo] {
 	return l
 }
 
+func (a *app) episodeIndex(seriesID, vid string) int {
+	if a.detail != nil && a.detail.ID == seriesID {
+		if a.current >= 0 && a.current < len(a.detail.VIDs) && a.detail.VIDs[a.current] == vid {
+			return a.current
+		}
+		for i, v := range a.detail.VIDs {
+			if v == vid {
+				return i
+			}
+		}
+	}
+	if cached := a.episodeCache[seriesID]; cached != nil {
+		for i, v := range cached.VIDs {
+			if v == vid {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func (a *app) loadEpisodeInfo(seriesID, vid string, l *loaded[hongguo.EpisodeInfo]) {
 	l.loading, l.err = true, nil
+	index := a.episodeIndex(seriesID, vid)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		v, err := hongguo.Episode(ctx, seriesID, vid)
+		v, err := hongguo.EpisodeAt(ctx, seriesID, index, vid)
 		a.win.Update(func() { l.value, l.err, l.loading = v, err, false })
 	}()
 }
