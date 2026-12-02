@@ -64,6 +64,7 @@ func TestResolvePlayFullProfileRecoversEmptyModels(t *testing.T) {
 }
 
 func TestFullMobileProfileBindsFinalBytes(t *testing.T) {
+	isolatePlaybackSession(t)
 	dev := &device{DeviceID: "1234567890123456789", IID: "2345678901234567890", CDID: "synthetic", Cookie: "odin_tt=issued; install_id=wrong; sessionid=account; store-region-src=uid"}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

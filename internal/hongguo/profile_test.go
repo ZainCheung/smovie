@@ -235,7 +235,16 @@ func TestResolvePlaySingleVideoModelV5PrimaryAndFlatParse(t *testing.T) {
 	t.Cleanup(func() { httpClient, deviceRetry = oldClient, oldRetry })
 	deviceRetry = time.Time{}
 
-	base, err := compileProfile(embeddedProfileJSON, "0.1.16", "embedded", time.Time{})
+	var p ProtocolProfile
+	if err := json.Unmarshal(embeddedProfileJSON, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Playback.RouteOrder = []string{"video_model_v5", "v5_full", "v5_post", "v5_tab", "openhongguo"}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := compileProfile(raw, "0.1.16", "embedded", time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,5 +277,19 @@ func TestResolvePlaySingleVideoModelV5PrimaryAndFlatParse(t *testing.T) {
 	}
 	if registers != 1 || singleCalls != 2 {
 		t.Fatalf("expected single registration + reused identity: registers=%d calls=%d", registers, singleCalls)
+	}
+}
+
+func TestEmbeddedProfileHotfixCompatibility(t *testing.T) {
+	p, err := ValidateProfileJSON(embeddedProfileJSON, "0.1.16")
+	if err != nil {
+		t.Fatalf("embedded profile incompatible with v0.1.16: %v", err)
+	}
+	if len(p.Playback.RouteOrder) == 0 || p.Playback.RouteOrder[0] == "video_model_v5" {
+		t.Fatalf("dead video_model_v5 route must not be primary: %v", p.Playback.RouteOrder)
+	}
+	if strings.HasPrefix(p.Playback.MobileVideoAPI, p.Playback.AppAPIBase+"/") {
+		t.Fatalf("mobile_video_api (%s) must not share host with app_api_base (%s) to prevent v0.1.16-v0.1.18 retry fallback to V3 signing",
+			p.Playback.MobileVideoAPI, p.Playback.AppAPIBase)
 	}
 }

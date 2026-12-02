@@ -168,11 +168,21 @@ func isolatePlaybackSession(t *testing.T) {
 	base, err := compileProfile(embeddedProfileJSON, "", "embedded", time.Time{})
 	if err == nil {
 		// Legacy unit tests in sign_test.go / playback_profile_test.go /
-		// play_compatibility_test.go assert exact request counts along the
-		// v5_post -> v5_tab -> v5_full chain. Pin that chain here while new
-		// tests explicitly exercise video_model_v5 and openhongguo routes.
+		// play_compatibility_test.go assert exact request counts and legacy
+		// 74332 player/v1 parameters along the v5_post -> v5_tab -> v5_full
+		// chain. Pin that test baseline here so protocol_default.json hotfixes
+		// can evolve independently without breaking protocol-mechanic tests.
 		base.raw.Playback.RouteOrder = []string{"v5_post", "v5_tab", "v5_full"}
 		base.routeSet = map[string]bool{"v5_post": true, "v5_tab": true, "v5_full": true}
+		base.raw.Playback.MobileVideoAPI = mobileVideoAPI
+		base.raw.Playback.MobileVersionCode = "74332"
+		base.raw.Playback.MobileVersionName = "7.4.3.32"
+		base.raw.Playback.MobileChannel = "vivo_8662_64"
+		base.raw.Playback.MobileDeviceType = "PGT-AN10"
+		base.raw.Playback.MobileOSVersion = "12"
+		base.raw.Playback.MobileDeviceLevel = 1
+		base.raw.Playback.FullVersionCode = "74332"
+		base.raw.Playback.FullVersionName = "7.4.3.32"
 		currentProfile.Store(base)
 	}
 	playbackDevice = nil
@@ -916,6 +926,7 @@ func TestPlaybackV5ReferenceVectors(t *testing.T) {
 }
 
 func TestPlaybackV5BindsIdentityAndWireBytes(t *testing.T) {
+	isolatePlaybackSession(t)
 	dev := &device{DeviceID: "1234567890123456789", IID: "2345678901234567890", CDID: "synthetic", Cookie: "ttreq=anonymous"}
 	now := time.Unix(1800000000, 0)
 	for n := range 32 {
