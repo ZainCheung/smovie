@@ -408,6 +408,7 @@ func parseRange(v string, total int64) (start, end int64, ok bool) {
 const playerHTML = `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
+:root{--ease-out:cubic-bezier(0.23,1,0.32,1)}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:#000;overflow:hidden;color:#fff;
   font-family:-apple-system,"PingFang SC","Segoe UI","Microsoft YaHei",sans-serif;-webkit-user-select:none;user-select:none}
@@ -462,17 +463,26 @@ body.nodm #dm{display:none}
 #toast.show{opacity:1}
 /* --- the custom controls (CUSTOM) --- */
 #bar{display:none}
-body.custom #bar{display:grid}
+body.custom #bar{display:flex;flex-direction:column}
 body.custom .side{display:none}
-body.custom:not(.active){cursor:none}
-#bar{position:fixed;left:12px;right:12px;bottom:12px;grid-template-columns:1fr auto;grid-template-areas:"s s" "l r";
-  align-items:center;column-gap:8px;padding:4px 8px 6px;border-radius:20px;background:rgba(36,36,38,.62);
+body.custom:not(.active):not(.paused){cursor:none}
+#bar{position:fixed;left:12px;right:12px;bottom:12px;padding:3px 8px;border-radius:12px;background:rgba(36,36,38,.58);
   -webkit-backdrop-filter:blur(24px) saturate(1.8);backdrop-filter:blur(24px) saturate(1.8);
   box-shadow:0 8px 30px rgba(0,0,0,.35),inset 0 0 0 .5px rgba(255,255,255,.12);
-  opacity:0;transition:opacity .25s;pointer-events:none}
-body.active #bar{opacity:1;pointer-events:auto}
+  opacity:0;transform:translateY(6px);pointer-events:none;
+  transition:opacity .24s var(--ease-out),transform .24s var(--ease-out),padding .24s var(--ease-out),border-radius .24s var(--ease-out),background .24s var(--ease-out)}
+body.paused #bar,body.active #bar{opacity:1;transform:translateY(0);pointer-events:auto}
+body.active #bar{padding:4px 8px 6px;border-radius:20px;background:rgba(36,36,38,.62)}
+#seek{display:flex;align-items:center;min-width:0;padding:0 8px}
+#ctrls-wrap{height:0;overflow:hidden;pointer-events:none;transition:height .24s var(--ease-out)}
+body.active #ctrls-wrap{height:36px;pointer-events:auto}
+#bar.menu-open #ctrls-wrap{overflow:visible}
+#ctrls{display:flex;align-items:center;justify-content:space-between;column-gap:8px;height:36px;
+  opacity:0;transform:translateY(6px);
+  transition:opacity .12s var(--ease-out),transform .18s var(--ease-out)}
+body.active #ctrls{opacity:1;transform:translateY(0);
+  transition:opacity .18s var(--ease-out) .05s,transform .24s var(--ease-out)}
 .grp{display:flex;align-items:center;gap:4px}
-#bl{grid-area:l} #br{grid-area:r} #seek{grid-area:s;display:flex;align-items:center;min-width:0;padding:0 8px}
 .cb{position:relative;width:36px;height:36px;border-radius:18px;background:none;display:flex;align-items:center;justify-content:center;
   color:rgba(255,255,255,.92);transition:background .15s,transform .1s;flex:none}
 .cb:hover{background:rgba(255,255,255,.14);color:#fff}
@@ -483,18 +493,25 @@ svg{display:block}
 .cb.big svg{width:26px;height:26px}
 .time{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:rgba(255,255,255,.92);flex:none;margin-left:6px}
 .track{position:relative;flex:1;min-width:40px;height:18px;cursor:pointer;touch-action:none}
-.track .rail,.track .buf,.track .fill{position:absolute;left:0;top:50%;height:6px;margin-top:-3px;border-radius:3px}
+.track .rail,.track .buf,.track .fill{position:absolute;left:0;top:50%;height:6px;margin-top:-3px;border-radius:3px;
+  transition:height .22s var(--ease-out),margin-top .22s var(--ease-out),border-radius .22s var(--ease-out)}
+body:not(.active) #prog .rail,body:not(.active) #prog .buf,body:not(.active) #prog .fill{height:4px;margin-top:-2px;border-radius:2px}
 .track .rail{right:0;background:rgba(255,255,255,.22)}
 .track .buf{background:rgba(255,255,255,.3);width:0}
 .track .fill{background:#fff;width:0}
 #prog .fill,#prog .knob{background:#ff0033}
 .track .knob{position:absolute;top:50%;width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;background:#fff;
-  box-shadow:0 1px 4px rgba(0,0,0,.4);transition:transform .12s;left:0}
-.track:hover .knob,.track.drag .knob{transform:scale(1.15)}
-.track:hover .rail,.track:hover .buf,.track:hover .fill,.track.drag .rail,.track.drag .buf,.track.drag .fill{height:8px;margin-top:-4px;border-radius:4px}
+  box-shadow:0 1px 4px rgba(0,0,0,.4);transition:transform .22s var(--ease-out);left:0}
+body:not(.active) #prog .knob{transform:scale(.75)}
+.track.drag .knob{transform:scale(1.15);transition-duration:.12s}
+.track.drag .rail,.track.drag .buf,.track.drag .fill{height:8px;margin-top:-4px;border-radius:4px}
+@media (hover:hover) and (pointer:fine){
+  body.active .track:hover .knob{transform:scale(1.15);transition-duration:.12s}
+  body.active .track:hover .rail,body.active .track:hover .buf,body.active .track:hover .fill{height:8px;margin-top:-4px;border-radius:4px}
+}
 .tip{position:absolute;bottom:26px;padding:3px 8px;border-radius:6px;background:rgba(0,0,0,.78);font-size:12px;font-weight:600;
   font-variant-numeric:tabular-nums;transform:translateX(-50%);opacity:0;pointer-events:none;transition:opacity .12s;white-space:nowrap}
-.track:hover .tip,.track.drag .tip{opacity:1}
+body.active .track:hover .tip,.track.drag .tip{opacity:1}
 #vol{display:flex;align-items:center}
 #vol .track{flex:none;width:0;min-width:0;overflow:hidden;transition:width .2s,margin .2s;margin:0}
 #vol:hover .track,#vol .track.drag{width:72px;margin:0 8px 0 2px;overflow:visible}
@@ -522,11 +539,15 @@ svg{display:block}
   background:rgba(36,36,38,.62);-webkit-backdrop-filter:blur(24px) saturate(1.8);backdrop-filter:blur(24px) saturate(1.8);
   box-shadow:0 8px 30px rgba(0,0,0,.35),inset 0 0 0 .5px rgba(255,255,255,.12);
   font-size:20px;font-weight:700;line-height:1.35;text-align:left;white-space:pre;overflow:hidden;text-overflow:ellipsis;
-  opacity:0;transition:opacity .25s,background .15s;pointer-events:none}
+  opacity:0;transition:opacity .24s var(--ease-out),background .15s;pointer-events:none}
 body.full.hostfs #ftitle:not(:empty){display:block}
 body.full.active #ftitle{opacity:1;pointer-events:auto}
 #ftitle:hover{background:rgba(64,64,66,.78)}
 @media (max-width:420px){ .time{display:none} }
+@media (prefers-reduced-motion:reduce){
+  #bar,#ctrls{transform:none}
+  #bar,#ctrls-wrap,#ctrls,.track .rail,.track .buf,.track .fill,.track .knob,#ftitle{transition-duration:.12s;transition-delay:0s}
+}
 </style></head>
 <body>
 <video id="v" controls playsinline preload="auto"></video>
@@ -548,18 +569,22 @@ body.full.active #ftitle{opacity:1;pointer-events:auto}
 <div id="toast"></div>
 <button id="ftitle" title="剧集信息与选集"></button>
 <div id="bar">
-  <div class="grp" id="bl">
-    <button class="cb big" id="play" title="播放/暂停 (空格)"><svg viewBox="0 0 24 24" fill="currentColor" class="pl-play"><path d="M7 4.8v14.4a1 1 0 0 0 1.5.86l12-7.2a1 1 0 0 0 0-1.72l-12-7.2A1 1 0 0 0 7 4.8z"/></svg><svg viewBox="0 0 24 24" fill="currentColor" class="pl-pause"><rect x="6" y="4.5" width="4" height="15" rx="1.2"/><rect x="14" y="4.5" width="4" height="15" rx="1.2"/></svg></button>
-    <div id="vol"><button class="cb" id="mute" title="静音 (M)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vo-on"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vo-off"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor"/><path d="m16 9 6 6M22 9l-6 6"/></svg></button>
-      <div class="track" id="volbar"><div class="rail"></div><div class="fill"></div><div class="knob"></div></div></div>
-    <span class="time"><span id="tcur">0:00</span> / <span id="tdur">0:00</span></span>
-  </div>
   <div id="seek"><div class="track" id="prog"><div class="rail"></div><div class="buf"></div><div class="fill"></div><div class="knob"></div><div class="tip"></div></div></div>
-  <div class="grp" id="br">
-    <button class="cb" id="dmb" title="弹幕 (D)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-on"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="M6.5 9.5h6M9 13.5h8.5M6.5 13.5h.01M15.5 9.5h2"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-off"><rect x="2.5" y="4.5" width="19" height="15" rx="3" opacity=".55"/><path d="M6.5 9.5h6M9 13.5h8.5" opacity=".55"/><path d="m4 3 16 18"/></svg></button>
-    <div class="wrap"><button class="cb" id="q" title="清晰度">清晰度</button><div class="menu" id="qmenu"></div></div>
-    <div class="wrap"><button class="cb" id="spd" title="倍速 ([ / ])">1x</button><div class="menu" id="spdmenu"></div></div>
-    <button class="cb" id="fs" title="全屏 (F)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="fs-enter"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="fs-exit"><path d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/></svg></button>
+  <div id="ctrls-wrap">
+    <div id="ctrls">
+      <div class="grp" id="bl">
+        <button class="cb big" id="play" title="播放/暂停 (空格)"><svg viewBox="0 0 24 24" fill="currentColor" class="pl-play"><path d="M7 4.8v14.4a1 1 0 0 0 1.5.86l12-7.2a1 1 0 0 0 0-1.72l-12-7.2A1 1 0 0 0 7 4.8z"/></svg><svg viewBox="0 0 24 24" fill="currentColor" class="pl-pause"><rect x="6" y="4.5" width="4" height="15" rx="1.2"/><rect x="14" y="4.5" width="4" height="15" rx="1.2"/></svg></button>
+        <div id="vol"><button class="cb" id="mute" title="静音 (M)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vo-on"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="vo-off"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor"/><path d="m16 9 6 6M22 9l-6 6"/></svg></button>
+          <div class="track" id="volbar"><div class="rail"></div><div class="fill"></div><div class="knob"></div></div></div>
+        <span class="time"><span id="tcur">0:00</span> / <span id="tdur">0:00</span></span>
+      </div>
+      <div class="grp" id="br">
+        <button class="cb" id="dmb" title="弹幕 (D)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-on"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="M6.5 9.5h6M9 13.5h8.5M6.5 13.5h.01M15.5 9.5h2"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-off"><rect x="2.5" y="4.5" width="19" height="15" rx="3" opacity=".55"/><path d="M6.5 9.5h6M9 13.5h8.5" opacity=".55"/><path d="m4 3 16 18"/></svg></button>
+        <div class="wrap"><button class="cb" id="q" title="清晰度">清晰度</button><div class="menu" id="qmenu"></div></div>
+        <div class="wrap"><button class="cb" id="spd" title="倍速 ([ / ])">1x</button><div class="menu" id="spdmenu"></div></div>
+        <button class="cb" id="fs" title="全屏 (F)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="fs-enter"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="fs-exit"><path d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/></svg></button>
+      </div>
+    </div>
   </div>
 </div>
 <div id="hold">2x 快进中 <i>▶▶</i><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2" fill="currentColor"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
@@ -582,7 +607,7 @@ function report(ended) {
 }
 const clock = s => { s = Math.floor(s); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const post = path => fetch(path, {method: 'POST'}).catch(() => {});
-const show = (id, on) => { $(id).hidden = !on; };
+const show = (id, on) => { $(id).hidden = !on; syncPaused(); };
 function toast(msg) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 1400); }
 const store = {
   get(k, d) { try { const x = localStorage.getItem('smovie.' + k); return x === null ? d : JSON.parse(x); } catch (_) { return d; } },
@@ -662,7 +687,7 @@ function freeze() {
   frozen = frames(3);
   return true;
 }
-function unfreeze() { advancing = false; freezeEl.classList.remove('show'); clearTimeout(loadingTimer); }
+function unfreeze() { advancing = false; freezeEl.classList.remove('show'); clearTimeout(loadingTimer); syncPaused(); }
 // The next episode takes the frozen frame's place once it shows. WebKit
 // tells of a frame a frame before the screen has the new video's layer,
 // which would show its black for that frame: wait for a few.
@@ -716,6 +741,7 @@ function takeSpare(info, ending) {
   quals = []; switching = null;
   cur = info; sent = false; token++;
   advancing = true; // no controls until it shows: firstFrame
+  syncPaused();
   show('loading', false); show('error', false); show('ended', false);
   dmLoad(info); refreshNav(); setMetadata(info);
   v.dispatchEvent(new Event('loadedmetadata')); // it had that as the spare: its rate, size and controls
@@ -742,7 +768,7 @@ const LEAD = 0.34;
 const nextReady = () => { const n = spare.info; return n && n.ep === cur.ep + 1 && goesOn() && spareFits(n) ? n : null; };
 function goOn(next, ending) {
   report(true);
-  document.body.classList.remove('active'); clearTimeout(idleTimer);
+  document.body.classList.remove('active'); clearTimeout(idleTimer); syncPaused();
   post('/step?v=' + cur.vid + '&to=ended'); // the app follows
   takeSpare(next, ending);
 }
@@ -765,7 +791,7 @@ async function poll(my) {
   if (st.phase === 'ready' || st.stream) {
     show('loading', false);
     v.src = '/media/' + cur.key + '.mp4';
-    v.play().catch(() => {});
+    v.play().catch(() => syncPaused());
     return;
   }
   if (st.phase === 'error') { show('loading', false); $('emsg').textContent = st.error || '未知错误'; show('error', true); return; }
@@ -811,7 +837,7 @@ function toggleFS() {
 function fsChanged() {
   if (HOST_FS) post('/fullscreen?to=' + (fsEl() ? 'on' : 'off'));
   else document.body.classList.toggle('full', !!fsEl());
-  wake();
+  if (document.body.classList.contains('active')) resetIdle();
 }
 function setHostFS(on) {
   HOST_FS = !!on;
@@ -924,7 +950,7 @@ function dmTick() {
 requestAnimationFrame(dmTick);
 onV('seeking', dmSeek);
 onV('seeked', dmSeek);
-onV('emptied', () => { dmClear(); dm.next = 0; dm.lastTime = 0; });
+onV('emptied', () => { dmClear(); dm.next = 0; dm.lastTime = 0; syncPaused(); });
 onV('pause', () => { for (const a of dm.live) a.pause(); });
 onV('play', () => { for (const a of dm.live) a.play(); });
 onV('ratechange', () => { for (const a of dm.live) a.playbackRate = v.playbackRate; });
@@ -940,16 +966,19 @@ $('dmb').onclick = dmToggle;
 
 window.smovie = { load, pause: () => { hold.paused = false; holdEnd(true); v.pause(); }, exitFullScreen: exitFS,
   fullScreen: on => document.body.classList.toggle('full', !!on),
-  panel: on => { document.body.classList.toggle('panel', !!on); wake(); }, hostFS: setHostFS };
+  panel: on => { document.body.classList.toggle('panel', !!on); if (document.body.classList.contains('active')) resetIdle(); }, hostFS: setHostFS };
 
 // The title opens the panel, and keeps the controls while the pointer is on it.
 $('ftitle').onclick = () => post('/fullscreen?to=panel');
 $('ftitle').addEventListener('mousedown', e => e.preventDefault());
-$('ftitle').addEventListener('mouseenter', () => { overBar = true; wake(); });
-$('ftitle').addEventListener('mouseleave', () => { overBar = false; wake(); });
+$('ftitle').addEventListener('mouseenter', e => {
+  if (!document.body.classList.contains('active') && !pointerMoved(e)) return;
+  notePointer(e); overBar = true; wake();
+});
+$('ftitle').addEventListener('mouseleave', () => { overBar = false; if (document.body.classList.contains('active')) resetIdle(); });
 
 // --- playback ---
-onV('play', () => { show('ended', false); if (!advancing) wake(); });
+onV('play', () => { show('ended', false); syncPaused(); if (document.body.classList.contains('active')) resetIdle(); });
 onV('volumechange', () => { if (!MUTED) { store.set('volume', v.volume); store.set('muted', v.muted); } });
 onV('ratechange', () => { if (v.readyState && !hold.on) store.set('speed', v.playbackRate); });
 onV('loadedmetadata', () => {
@@ -957,6 +986,7 @@ onV('loadedmetadata', () => {
   if (switching) { v.currentTime = Math.min(switching.t, Math.max(0, v.duration - 1)); toast('已切换至 ' + switching.label); switching = null; }
   else if (cur && cur.start > 3 && cur.start < v.duration - 5) { v.currentTime = cur.start; toast('从 ' + clock(cur.start) + ' 继续播放'); }
   dmSeek();
+  syncPaused();
   if (cur && v.videoWidth) post('/meta?v=' + cur.vid + '&w=' + v.videoWidth + '&h=' + v.videoHeight);
 });
 onV('timeupdate', () => { if (!v.paused && Date.now() - lastReport > 5000) report(false); });
@@ -970,6 +1000,7 @@ onV('ended', () => {
     // On to the next with no screen between: the app plays it, and the
     // page holds this frame until it shows.
     advancing = freeze();
+    syncPaused();
     post('/step?v=' + cur.vid + '&to=ended');
     // Should the app not go on, as when the setting just changed, say so.
     const my = token;
@@ -982,7 +1013,6 @@ onV('ended', () => {
 function endScreen() {
   $('endtitle').textContent = hasNext() ? '第 ' + cur.ep + ' 集已播完' : '全剧终';
   show('ended', true);
-  wake();
 }
 onV('error', () => { if (v.getAttribute('src')) { unfreeze(); $('emsg').textContent = '视频无法解码，请重试'; show('error', true); } });
 onV('dblclick', e => { e.preventDefault(); toggleFS(); });
@@ -992,22 +1022,47 @@ $('next').onclick = $('endnext').onclick = () => step('next');
 $('replay').onclick = () => { v.currentTime = 0; v.play(); };
 $('retry').onclick = () => { show('error', false); if (cur) { post('/retry?v=' + cur.vid); const c = cur; cur = null; load(c); } };
 
-// The side buttons show with the controls: while the pointer moves, and
-// while paused.
-let idleTimer;
+// Full controls show only while the pointer moves or interacts with them;
+// when paused and idle, the bar collapses smoothly to the progress bar alone.
+let idleTimer, lastX = null, lastY = null;
+const pointerMoved = e => lastX !== e.clientX || lastY !== e.clientY;
+const notePointer = e => { lastX = e.clientX; lastY = e.clientY; };
+function sleep() {
+  clearTimeout(idleTimer);
+  if (!busy()) document.body.classList.remove('active');
+}
+function resetIdle() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(sleep, 2000);
+}
 function wake() {
-  document.body.classList.add('active'); clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => { if (!v.paused && !busy()) document.body.classList.remove('active'); }, 2500);
+  document.body.classList.add('active');
+  resetIdle();
+}
+function syncPaused() {
+  const shown = !!(v && v.paused && v.getAttribute('src') && !advancing && !(v.ended && goesOn())
+    && $('loading').hidden && $('error').hidden && $('ended').hidden);
+  document.body.classList.toggle('paused', shown);
 }
 // The controls stay while the pointer is on them, drags or a menu is open.
 let overBar = false;
 const busy = () => overBar || document.querySelector('.track.drag') || document.querySelector('.menu.open');
-['mousemove', 'mousedown'].forEach(e => document.addEventListener(e, wake));
-document.addEventListener('mouseleave', () => { if (!v.paused && !busy()) document.body.classList.remove('active'); });
+document.addEventListener('mousemove', e => {
+  if (!pointerMoved(e)) return;
+  notePointer(e);
+  const bar = $('bar'), ftitle = $('ftitle');
+  overBar = (bar && bar.matches(':hover')) || (ftitle && ftitle.matches(':hover'));
+  wake();
+});
+document.addEventListener('mouseleave', () => {
+  lastX = lastY = null;
+  overBar = false;
+  if (!busy()) sleep();
+});
 onV('pause', () => {
   if (!v.ended) report(false);
   if (advancing || (v.ended && goesOn())) return; // going on: no controls
-  clearTimeout(idleTimer); document.body.classList.add('active');
+  syncPaused();
 });
 
 // --- keys, from the page, or from the app while its own UI has the focus ---
@@ -1043,7 +1098,8 @@ function key(k, shift) {
   else if (k === 'd' || k === 'D') dmToggle();
   else if (k === 'Escape' && HOST_FS) post('/fullscreen?to=off');
   else return false;
-  wake(); return true;
+  if (document.body.classList.contains('active')) resetIdle();
+  return true;
 }
 // Holding → or space plays at 2x until it is let go, as video apps have
 // it, and leaves playback as it was: a paused video plays while held and
@@ -1067,7 +1123,7 @@ function holdStart() {
   hold.on = true; hold.rate = v.playbackRate; hold.paused = v.paused;
   v.playbackRate = HOLD_RATE;
   if (v.paused) v.play().catch(() => {});
-  $('hold').classList.add('show'); wake();
+  $('hold').classList.add('show');
   if (hold.lockable) hold.lockTimer = setTimeout(holdLock, Math.max(0, LOCK_AFTER - (Date.now() - hold.since)));
 }
 function holdLock() {
@@ -1102,7 +1158,7 @@ onV('ratechange', () => {
 // unlock takes the key that ends a lock, so that it does nothing else.
 function unlock() {
   if (!hold.locked) return false;
-  holdEnd(true); toast('已退出倍速锁定'); wake();
+  holdEnd(true); toast('已退出倍速锁定');
   return true;
 }
 // press is a hold key going down, from the page or (app) the app.
@@ -1116,7 +1172,7 @@ function press(k, repeat, app) {
     if (pending && hold.app) { hold.app = true; holdStart(); appHeld(); return; } // the app's repeat: held
     clearTimeout(hold.timer);
     hold.key = k; hold.app = true; hold.since = Date.now();
-    hold.timer = setTimeout(() => { hold.timer = 0; hold.key = ''; hold.app = false; HOLD_KEYS[k](); wake(); }, APP_TAP);
+    hold.timer = setTimeout(() => { hold.timer = 0; hold.key = ''; hold.app = false; HOLD_KEYS[k](); }, APP_TAP);
     return;
   }
   if (!repeat) {
@@ -1138,7 +1194,7 @@ function appHeld() {
 }
 function release(k) {
   if (k !== hold.key) return;
-  if (hold.timer) { clearTimeout(hold.timer); hold.timer = 0; hold.key = ''; hold.app = false; HOLD_KEYS[k](); wake(); }
+  if (hold.timer) { clearTimeout(hold.timer); hold.timer = 0; hold.key = ''; hold.app = false; HOLD_KEYS[k](); }
   else holdEnd();
 }
 // In the capture phase, so that the <video>'s own keys don't act twice.
@@ -1175,7 +1231,7 @@ window.smovie.key = k => {
     if (k === hold.key && hold.app && Date.now() - hold.appLast < APP_GONE) { hold.appLast = Date.now(); return true; }
     return unlock();
   }
-  if (HOLD_KEYS[k]) { press(k, false, true); wake(); return true; }
+  if (HOLD_KEYS[k]) { press(k, false, true); return true; }
   return k.startsWith('Shift+') ? key(k.slice(6), true) : key(k, false);
 };
 
@@ -1197,7 +1253,7 @@ function slider(el, set, done, tip) {
   });
   el.addEventListener('pointerdown', e => {
     if (e.button !== 0) return;
-    e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add('drag'); set(frac(e));
+    e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add('drag'); wake(); set(frac(e));
   });
   el.addEventListener('pointermove', e => { if (el.classList.contains('drag')) set(frac(e)); });
   const end = e => { if (!el.classList.contains('drag')) return; el.classList.remove('drag'); if (done) done(frac(e)); wake(); };
@@ -1226,12 +1282,20 @@ function paintSpeed() {
   for (const b of $('spdmenu').children) b.classList.toggle('on', Math.abs(+b.dataset.r - r) < 0.01);
 }
 function togglePlay() { if (!v.getAttribute('src')) return; if (v.paused) v.play().catch(() => {}); else v.pause(); }
+function syncMenus() {
+  const open = !!document.querySelector('.menu.open');
+  $('bar').classList.toggle('menu-open', open);
+  if (!open && document.body.classList.contains('active')) resetIdle();
+}
 function setupControls() {
   document.body.classList.add('custom');
   v.controls = false;
   const bar = $('bar');
-  bar.addEventListener('mouseenter', () => { overBar = true; wake(); });
-  bar.addEventListener('mouseleave', () => { overBar = false; wake(); });
+  bar.addEventListener('mouseenter', e => {
+    if (!document.body.classList.contains('active') && !pointerMoved(e)) return;
+    notePointer(e); overBar = true; wake();
+  });
+  bar.addEventListener('mouseleave', () => { overBar = false; if (document.body.classList.contains('active')) resetIdle(); });
   // Buttons take no focus, so that Space and the arrows stay the player's.
   bar.addEventListener('mousedown', e => { if (e.target.closest('button')) e.preventDefault(); });
   bar.addEventListener('dblclick', e => e.stopPropagation());
@@ -1242,17 +1306,20 @@ function setupControls() {
   for (const r of SPEEDS.slice().reverse()) {
     const b = document.createElement('button');
     b.dataset.r = r; b.textContent = r + 'x';
-    b.onclick = () => { v.playbackRate = r; store.set('speed', r); menu.classList.remove('open'); toast(r + 'x 倍速'); };
+    b.onclick = () => { v.playbackRate = r; store.set('speed', r); menu.classList.remove('open'); syncMenus(); toast(r + 'x 倍速'); };
     menu.appendChild(b);
   }
-  $('spd').onclick = e => { e.stopPropagation(); $('qmenu').classList.remove('open'); menu.classList.toggle('open'); paintSpeed(); };
+  $('spd').onclick = e => { e.stopPropagation(); $('qmenu').classList.remove('open'); menu.classList.toggle('open'); syncMenus(); paintSpeed(); };
   $('q').onclick = e => {
     e.stopPropagation(); menu.classList.remove('open');
     if ($('qmenu').classList.toggle('open')) openQMenu();
+    syncMenus();
   };
   document.addEventListener('pointerdown', e => {
     const w = e.target.closest('.wrap');
-    for (const m of document.querySelectorAll('.menu.open')) if (!w || !w.contains(m)) m.classList.remove('open');
+    let closed = false;
+    for (const m of document.querySelectorAll('.menu.open')) if (!w || !w.contains(m)) { m.classList.remove('open'); closed = true; }
+    if (closed) syncMenus();
   });
   slider($('prog'), f => { if (v.duration) { scrub = f * v.duration; paintTime(); } },
     f => { if (v.duration) v.currentTime = Math.min(v.duration - 0.1, f * v.duration); scrub = -1; paintTime(); },
@@ -1292,6 +1359,7 @@ function paintQMenu() {
     b.classList.toggle('on', q === px);
     b.onclick = () => {
       m.classList.remove('open');
+      syncMenus();
       if (!cur || q === px) return;
       switching = {t: v.currentTime, label: qlabel(q)};
       post('/quality?v=' + cur.vid + '&q=' + (i === 0 ? 0 : q) + '&t=' + v.currentTime.toFixed(1));
