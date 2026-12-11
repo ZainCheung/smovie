@@ -196,8 +196,10 @@ func isolatePlaybackSession(t *testing.T) {
 		currentProfile.Store(base)
 	}
 	playbackDevice = nil
+	resetSearchState()
 	t.Cleanup(func() {
 		playbackDevice = old
+		resetSearchState()
 		currentProfile.Store(oldProfile)
 		routeClock = oldClock
 		resetRouteHealth()

@@ -247,56 +247,6 @@ func BrowseGenre(ctx context.Context, category, genre string, page int) (*Page, 
 	return nil, errors.New("来源目录暂不可用")
 }
 
-// Search queries the official site's search.
-func Search(ctx context.Context, keyword string, page int) (*Page, error) {
-	keyword = strings.TrimSpace(keyword)
-	if keyword == "" {
-		return nil, errors.New("请输入搜索词")
-	}
-	if page < 1 {
-		page = 1
-	}
-	q := url.Values{"aid": {"8662"}, "query": {keyword}, "page": {strconv.Itoa(page)}}
-	body, err := get(ctx, SiteOrigin+"/api/search/result?"+q.Encode(), "application/json, text/plain, */*")
-	if err != nil {
-		return nil, fmt.Errorf("搜索失败：%w", err)
-	}
-	var payload struct {
-		SearchList []struct {
-			Keyword   string          `json:"keyword"`
-			Name      string          `json:"name"`
-			VideoData json.RawMessage `json:"video_data"`
-		} `json:"searchList"`
-		TotalPages int  `json:"totalPages"`
-		HasMore    bool `json:"hasMore"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, errors.New("搜索返回异常数据")
-	}
-	out := &Page{Page: page, TotalPages: payload.TotalPages}
-	if payload.HasMore && out.TotalPages <= page {
-		out.TotalPages = page + 1
-	}
-	seen := map[string]bool{}
-	for _, item := range payload.SearchList {
-		var r rawSeries
-		_ = json.Unmarshal(item.VideoData, &r)
-		if r.SeriesID == "" {
-			r.SeriesID = item.Keyword
-		}
-		if r.SeriesName == "" && r.SeriesTitle == "" {
-			r.SeriesName = item.Name
-		}
-		s := r.series()
-		if !seriesIDPattern.MatchString(s.ID) || s.Title == "" || seen[s.ID] {
-			continue
-		}
-		seen[s.ID] = true
-		out.Items = append(out.Items, s)
-	}
-	return out, nil
-}
-
 // Detail is a series with its episodes, in order.
 type Detail struct {
 	Series
