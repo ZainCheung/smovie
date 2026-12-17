@@ -114,15 +114,27 @@ func (a *app) toggleMyList(c *ui.Context, s hongguo.Series) {
 			a.albums = append(a.albums[:albumIdx:albumIdx], a.albums[albumIdx+1:]...)
 			a.saveFollowed()
 		}
-		if albumIdx >= 0 && !inList {
-			c.Toast("已取消订阅合集")
+		if c != nil {
+			if albumIdx >= 0 && !inList {
+				c.Toast("已取消订阅合集")
+			} else {
+				c.Toast("已从我的片单移除")
+			}
 		} else {
-			c.Toast("已从我的片单移除")
+			if albumIdx >= 0 && !inList {
+				a.pendingToast = "已取消订阅合集"
+			} else {
+				a.pendingToast = "已从我的片单移除"
+			}
 		}
 		return
 	}
 	a.myList = append([]listed{{Series: s, Added: time.Now()}}, a.myList...)
-	c.Toast("已加入我的片单")
+	if c != nil {
+		c.Toast("已加入我的片单")
+	} else {
+		a.pendingToast = "已加入我的片单"
+	}
 	saveMyList(append([]listed(nil), a.myList...))
 }
 
@@ -150,7 +162,8 @@ func (a *app) myListButton(c *ui.Context, key string, s hongguo.Series, size flo
 	}
 }
 
-// myListPage shows My List as a grid.
+// myListPage shows My List as a grid, together with local reservations and
+// followed collections.
 func (a *app) myListPage(c *ui.Context) {
 	ui.Column(c).Gap(18).Padding(navHeight+28, pagePad, 56, pagePad).Children(func() {
 		ui.Row(c).AlignItems(ui.End).Gap(12).Children(func() {
@@ -161,18 +174,94 @@ func (a *app) myListPage(c *ui.Context) {
 		})
 		w, _ := c.Size()
 		cols := max(2, int((w-2*pagePad+14)/(cardW+14)))
-		a.albumRow(c, float32(math.Floor(float64((w-2*pagePad-14*float32(cols-1))/float32(cols))))-0.5)
-		if len(a.myList) == 0 && len(a.albums) > 0 {
+		cw := float32(math.Floor(float64((w-2*pagePad-14*float32(cols-1))/float32(cols)))) - 0.5
+		a.reservationRow(c, cw)
+		a.albumRow(c, cw)
+		if len(a.myList) == 0 && (len(a.albums) > 0 || len(a.reservations) > 0) {
 			return
 		}
 		if len(a.myList) == 0 {
 			ui.Column(c).Padding(100, 0).Center().Gap(14).Children(func() {
 				ui.Icon(c, iconPlus).Size(44, 44).TextColor(colorFaint)
 				ui.Text(c, "片单还是空的").FontSize(16).TextColor(colorMuted)
-				ui.Text(c, "在剧集详情里点 ＋ 收藏想看的剧，之后在这里找到它们").FontSize(13).TextColor(colorFaint)
+				ui.Text(c, "在剧集详情里点 ＋ 收藏想看的剧，或在即将上线里预约新剧").FontSize(13).TextColor(colorFaint)
 			})
 			return
 		}
 		a.seriesGrid(c, a.myListSeries())
+	})
+}
+
+// reservationRow shows locally monitored upcoming dramas and newly released ones.
+func (a *app) reservationRow(c *ui.Context, cw float32) {
+	if len(a.reservations) == 0 {
+		return
+	}
+	var released, waiting []reservation
+	for _, r := range a.reservations {
+		if r.Released {
+			released = append(released, r)
+		} else {
+			waiting = append(waiting, r)
+		}
+	}
+	ordered := append(released, waiting...)
+	ui.Column(c.Key("reservations")).Gap(10).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+			ui.Text(c, "我的预约").FontSize(18).FontWeight(700)
+			ui.Textf(c, "%d 部", len(ordered)).FontSize(12).TextColor(colorFaint)
+			if len(released) > 0 {
+				ui.Textf(c, "%d 部已上线", len(released)).FontSize(11).FontWeight(700).Padding(2, 8).Radius(10).
+					Background(colorRed).TextColor(colorWhite)
+			}
+			ui.Spacer(c)
+			if len(waiting) > 0 {
+				label := "检查上线"
+				if a.reserveChecking {
+					label = "检查中…"
+				}
+				btn := ui.Button(c.Key("check-reserves"), label).Disabled(a.reserveChecking)
+				if btn.Clicked() {
+					a.checkReservations(true)
+				}
+			}
+			if linkButton(c, "more-upcoming", "去发现新剧").Clicked() {
+				a.go_("upcoming")
+				a.scroll("upcoming").Y = 0
+			}
+		})
+		now := reservationClock()
+		ui.Row(c).Wrap().GapX(14).GapY(22).Padding(8, 0).Children(func() {
+			for _, r := range ordered {
+				id := r.Series.ID
+				note := formatReleaseTime(r.PublishAt, r.ReleaseNote)
+				if cd := formatCountdown(r.PublishAt, now); cd != "" && !r.Released {
+					note = cd
+				}
+				if r.Released {
+					note = "已上线 · 点击立即观看"
+				}
+				s := r.Series
+				s.EpisodeLabel = ""
+				ui.Box(c).Key("res-" + id).Children(func() {
+					a.posterCard(c, s, cw, note, &cardExtra{
+						open:        func() { a.openReserved(id) },
+						remove:      func() { a.removeReservation(c, id) },
+						removeLabel: "取消预约",
+					})
+					if r.Released {
+						badge := "已上线"
+						if !r.Seen {
+							badge = "刚上线"
+						}
+						ui.Text(c, badge).Absolute().Left(8).Top(8).FontSize(11).FontWeight(800).Padding(3, 8).Radius(4).
+							Background(colorRed).TextColor(colorWhite)
+					} else {
+						ui.Text(c, "已预约").Absolute().Left(8).Top(8).FontSize(11).FontWeight(700).Padding(3, 8).Radius(4).
+							Background(rgba(0, 0, 0, 185)).TextColor(colorWhite)
+					}
+				})
+			}
+		})
 	})
 }

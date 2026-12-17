@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"runtime"
 	"time"
 
@@ -90,38 +91,61 @@ func (a *app) view(c *ui.Context) {
 	c.SetTheme(a.theme)
 	c.Root().Background(colorBG)
 	if a.playerFull {
-		if a.page == "watch" {
+		switch a.page {
+		case "watch":
 			a.fullPlayer(c)
+			return
+		case "feed":
+			a.fullFeedPlayer(c)
 			return
 		}
 		a.setPlayerFull(false)
 	}
 	st := a.scroll(a.page)
 	ui.Box(c).Fill().Children(func() {
-		ui.Scroll(c.Key(a.page)).Fill().TrackScroll(st).Children(func() {
-			switch a.page {
-			case "home":
-				a.homePage(c)
-			case "watch":
-				a.watchPage(c)
-			case "search":
-				a.searchPage(c)
-			case "history":
-				a.historyPage(c)
-			case "settings":
-				a.settingsPage(c)
-			case "mylist":
-				a.myListPage(c)
-			case "rank":
-				a.rankPage(c)
-			default:
-				a.categoryPage(c, a.page)
-			}
-		})
-		a.navBar(c, st.Y)
+		if a.page == "feed" {
+			a.feedPage(c)
+		} else {
+			ui.Scroll(c.Key(a.page)).Fill().TrackScroll(st).Children(func() {
+				switch a.page {
+				case "home":
+					a.homePage(c)
+				case "watch":
+					a.watchPage(c)
+				case "search":
+					a.searchPage(c)
+				case "history":
+					a.historyPage(c)
+				case "settings":
+					a.settingsPage(c)
+				case "mylist":
+					a.myListPage(c)
+				case "rank":
+					a.rankPage(c)
+				case "upcoming":
+					a.upcomingPage(c)
+				default:
+					a.categoryPage(c, a.page)
+				}
+			})
+		}
+		navScroll := st.Y
+		if a.page == "feed" {
+			navScroll = 100
+		}
+		a.navBar(c, navScroll)
 		a.detailsDialog(c)
 	})
 	a.syncSettings()
+	if a.pendingNotice != nil {
+		n := a.pendingNotice
+		a.pendingNotice = nil
+		if n.action != "" && n.onTap != nil {
+			c.ToastAction(n.text, n.action, n.onTap)
+		} else {
+			c.Toast(n.text)
+		}
+	}
 	if a.pendingToast != "" {
 		msg := a.pendingToast
 		a.pendingToast = ""
@@ -161,12 +185,14 @@ func (a *app) navBar(c *ui.Context, scrolled float32) {
 			ui.Text(c, "红果").FontSize(24).FontWeight(900).TextColor(colorRed).LetterSpacing(1)
 			ui.Text(c, "短剧").FontSize(24).FontWeight(300).TextColor(colorWhite)
 		})
-		ui.Row(c).Gap(18).Margin(0, 0, 0, 14).Children(func() {
+		ui.Row(c).Gap(16).Margin(0, 0, 0, 12).Children(func() {
 			a.navTab(c, "home", "首页")
+			a.navTab(c, "feed", "刷剧")
 			for _, cat := range hongguo.Categories {
 				a.navTab(c, cat.Slug, cat.Label)
 			}
 			a.navTab(c, "rank", "排行榜")
+			a.navTab(c, "upcoming", "即将上线")
 			a.navTab(c, "mylist", "我的片单")
 		})
 		ui.Spacer(c)
@@ -278,7 +304,11 @@ func winControlForeground(btn ui.Element) ui.Color {
 
 func (a *app) navTab(c *ui.Context, page, label string) {
 	active := a.page == page || (a.page == "watch" && a.backTo == page)
-	tab := ui.ButtonBase(c.Key("tab-"+page)).Padding(6, 2).Label(label)
+	badge := 0
+	if page == "mylist" {
+		badge = a.unseenReleasedCount()
+	}
+	tab := ui.ButtonBase(c.Key("tab-"+page)).Row().AlignItems(ui.Center).Gap(5).Padding(6, 2).Label(label)
 	tab.Children(func() {
 		t := ui.Text(c, label).FontSize(14).SingleLine()
 		switch {
@@ -288,6 +318,10 @@ func (a *app) navTab(c *ui.Context, page, label string) {
 			t.TextColor(rgba(220, 220, 220, 255))
 		default:
 			t.TextColor(colorMuted)
+		}
+		if badge > 0 {
+			ui.Text(c, fmt.Sprint(badge)).FontSize(10).FontWeight(800).Padding(1, 5).Radius(8).
+				Background(colorRed).TextColor(colorWhite).SingleLine()
 		}
 	})
 	if tab.Clicked() {

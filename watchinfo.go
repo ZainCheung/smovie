@@ -263,7 +263,19 @@ func (a *app) episodePanel(c *ui.Context, s hongguo.Series, width, gridH float32
 				}
 				switch {
 				case showSeasons && seasons.value != nil:
-					ui.Textf(c, "共 %d 季", len(*seasons.value)).FontSize(12).TextColor(colorMuted)
+					playableCnt, upcomingCnt := 0, 0
+					for _, se := range *seasons.value {
+						if isSeasonUpcoming(se) {
+							upcomingCnt++
+						} else {
+							playableCnt++
+						}
+					}
+					if upcomingCnt > 0 {
+						ui.Textf(c, "共 %d 季 · %d 季可预约", playableCnt, upcomingCnt).FontSize(12).TextColor(colorMuted)
+					} else {
+						ui.Textf(c, "共 %d 季", len(*seasons.value)).FontSize(12).TextColor(colorMuted)
+					}
 				case !showSeasons && a.detail != nil && a.current >= 0:
 					ui.Textf(c, "正在播放第 %d 集 · 共 %d 集", a.current+1, len(a.detail.VIDs)).FontSize(12).TextColor(colorMuted)
 				}

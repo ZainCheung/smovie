@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -73,21 +74,43 @@ func (a *app) loadSeasons(album string, seed hongguo.Series, l *loaded[[]hongguo
 
 func seasonCachePath() string { return filepath.Join(configDir(), "seasons.json") }
 
-// playableSeasons drops upcoming/unreleased placeholder seasons (zero episodes)
-// that older caches or upstream album feeds may include.
+func isSeasonUpcoming(s hongguo.Season) bool {
+	return s.Upcoming || (s.EpisodeCount <= 0 && s.EpisodeLabel == "")
+}
+
+// playableSeasons filters out upcoming/unreleased placeholder seasons (zero
+// episodes) for followed-album tracking so an unreleased next season is not
+// treated as already playable or newly launched.
 func playableSeasons(list []hongguo.Season) []hongguo.Season {
 	if len(list) == 0 {
 		return list
 	}
 	out := make([]hongguo.Season, 0, len(list))
 	for _, s := range list {
-		if s.EpisodeCount > 0 || s.EpisodeLabel != "" {
+		if !isSeasonUpcoming(s) {
 			out = append(out, s)
 		}
 	}
 	if len(out) == 0 {
 		return list
 	}
+	return out
+}
+
+// orderSeasonsForDisplay sorts seasons in descending order (newest first),
+// pinning any upcoming/reservable next season at the very top.
+func orderSeasonsForDisplay(list []hongguo.Season) []hongguo.Season {
+	out := append([]hongguo.Season(nil), list...)
+	sort.SliceStable(out, func(i, j int) bool {
+		ui, uj := isSeasonUpcoming(out[i]), isSeasonUpcoming(out[j])
+		if ui != uj {
+			return ui // upcoming/reservable seasons come first
+		}
+		if out[i].Index != out[j].Index {
+			return out[i].Index > out[j].Index // descending by season index
+		}
+		return out[i].ID > out[j].ID
+	})
 	return out
 }
 
@@ -98,9 +121,6 @@ func (a *app) seasonCache() map[string][]hongguo.Season {
 		a.seasonDisk = map[string][]hongguo.Season{}
 		if data, err := os.ReadFile(seasonCachePath()); err == nil {
 			_ = json.Unmarshal(data, &a.seasonDisk)
-			for k, v := range a.seasonDisk {
-				a.seasonDisk[k] = playableSeasons(v)
-			}
 		}
 	}
 	return a.seasonDisk
@@ -174,7 +194,7 @@ func (a *app) seasonsPanel(c *ui.Context, l *loaded[[]hongguo.Season], width flo
 			})
 			return
 		}
-		for _, s := range *l.value {
+		for _, s := range orderSeasonsForDisplay(*l.value) {
 			a.seasonRow(c, s, width-20)
 		}
 	})
@@ -184,10 +204,10 @@ func (a *app) seasonsPanel(c *ui.Context, l *loaded[[]hongguo.Season], width flo
 // playing it, or a mark on the season that plays.
 func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 	cur := a.detail != nil && a.detail.ID == s.ID
-	unreleased := !cur && s.EpisodeCount <= 0 && s.EpisodeLabel == ""
-	row := ui.ButtonBase(c.Key("season" + s.ID)).Width(width).Padding(8).Radius(10).Gap(12).AlignItems(ui.Center).
-		Disabled(unreleased).Label(fmt.Sprintf("第%d季 %s", s.Index, s.Title))
-	hover := row.Hovered() && !unreleased
+	unreleased := !cur && isSeasonUpcoming(s)
+	row := ui.Row(c.Key("season" + s.ID)).Width(width).Padding(8).Radius(10).Gap(12).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).Label(fmt.Sprintf("第%d季 %s", s.Index, s.Title))
+	hover := row.Hovered()
 	switch {
 	case cur:
 		row.Background(rgba(255, 255, 255, 22)).Border(1, withAlpha(colorRed, 160))
@@ -195,6 +215,13 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 		row.Background(rgba(255, 255, 255, 22))
 	default:
 		row.Background(rgba(255, 255, 255, 10))
+	}
+	if row.Clicked() && !cur {
+		if unreleased {
+			a.showUpcomingDetails(s.Series, time.Time{}, "", s.Heat)
+		} else {
+			a.open(s.Series)
+		}
 	}
 	row.Children(func() {
 		ui.Box(c).Size(48, 64).Shrink(0).Radius(6).Clip().Background(colorCard).Children(func() {
@@ -205,6 +232,10 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 			if pic.Img != nil {
 				ui.Image(c, pic.Img).Absolute().Left(0).Top(0).Right(0).Bottom(0).Fit(ui.Cover).Opacity(pic.Fade)
 			}
+			if unreleased {
+				ui.Text(c, "可预约").Absolute().Left(3).Top(3).FontSize(9).FontWeight(800).Padding(1, 4).Radius(3).
+					Background(colorRed).TextColor(colorWhite)
+			}
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
 			ui.Text(c, s.Title).FontSize(14).FontWeight(600).SingleLine()
@@ -212,7 +243,11 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 			switch {
 			case cur:
 			case unreleased:
-				sub += " · 暂未上线"
+				if r, ok := a.reservationOf(s.ID); ok && !r.PublishAt.IsZero() {
+					sub += " · " + formatReleaseTime(r.PublishAt, r.ReleaseNote)
+				} else {
+					sub += " · 待上线 · 可预约"
+				}
 			case s.Heat != "":
 				sub += " · " + s.Heat
 			case s.EpisodeLabel != "":
@@ -231,8 +266,7 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 			return
 		}
 		if unreleased {
-			ui.Text(c, "待上线").Shrink(0).FontSize(12).FontWeight(600).Padding(6, 12).Radius(8).
-				TextColor(colorFaint).Background(rgba(255, 255, 255, 12))
+			a.reservePill(c, "season-res-"+s.ID, s.Series, time.Time{}, "", s.Heat, false)
 			return
 		}
 		label := "播放"
@@ -242,9 +276,6 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 		ui.Text(c, label).Shrink(0).FontSize(13).FontWeight(600).Padding(7, 16).Radius(8).
 			Background(rgba(255, 255, 255, 26+30*b2f(hover)))
 	})
-	if row.Clicked() && !cur && !unreleased {
-		a.open(s.Series)
-	}
 }
 
 // --- following a collection ---
@@ -339,7 +370,8 @@ func (a *app) toggleFollow(c *ui.Context, album string, seasons []hongguo.Season
 		a.albums = append(a.albums[:i:i], a.albums[i+1:]...)
 		c.Toast("已取消订阅合集")
 	} else {
-		a.albums = append([]followed{{AlbumID: album, Seasons: seasons, Seen: len(seasons), Added: time.Now()}}, a.albums...)
+		playable := playableSeasons(seasons)
+		a.albums = append([]followed{{AlbumID: album, Seasons: playable, Seen: len(playable), Added: time.Now()}}, a.albums...)
 		c.Toast("已订阅合集，有新季时会在我的片单提醒")
 	}
 	a.saveFollowed()
@@ -347,11 +379,12 @@ func (a *app) toggleFollow(c *ui.Context, album string, seasons []hongguo.Season
 
 // seasonsLoaded keeps a followed collection's seasons up to date.
 func (a *app) seasonsLoaded(album string, seasons []hongguo.Season) {
+	playable := playableSeasons(seasons)
 	i := a.followIndex(album)
-	if i < 0 || len(seasons) < len(a.albums[i].Seasons) {
+	if i < 0 || len(playable) < len(a.albums[i].Seasons) {
 		return // a search that missed some does not take them away
 	}
-	a.albums[i].Seasons = seasons
+	a.albums[i].Seasons = playable
 	a.saveFollowed()
 }
 

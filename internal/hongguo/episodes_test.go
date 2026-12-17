@@ -365,7 +365,7 @@ func TestEpisodesReturnsErrNotReleasedWithoutFallingThroughTo404(t *testing.T) {
 	}
 }
 
-func TestSeasonsViaOpenhongguoSkipsUnreleasedZeroEpisodeSeasons(t *testing.T) {
+func TestSeasonsViaOpenhongguoKeepsUpcomingZeroEpisodeSeasons(t *testing.T) {
 	isolatePlaybackSession(t)
 	ohgMu.Lock()
 	ohgBackupEnabled = true
@@ -389,7 +389,7 @@ func TestSeasonsViaOpenhongguoSkipsUnreleasedZeroEpisodeSeasons(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeasonsProgress failed: %v", err)
 	}
-	if len(seasons) != 1 || seasons[0].ID != "7710256822552103998" {
-		t.Fatalf("expected unreleased season to be filtered out, got %+v", seasons)
+	if len(seasons) != 2 || seasons[0].ID != "7710256822552103998" || seasons[0].Upcoming || seasons[1].ID != "7711670675403983897" || !seasons[1].Upcoming {
+		t.Fatalf("expected released season 17 and upcoming season 18, got %+v", seasons)
 	}
 }

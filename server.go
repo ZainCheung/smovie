@@ -39,6 +39,26 @@ type episodeInfo struct {
 	AutoNext bool `json:"autoNext,omitempty"`
 }
 
+// feedMeta is the current drama metadata shown in the top-right glass card
+// when the video is paused in feed mode.
+type feedMeta struct {
+	Active    bool     `json:"active"`
+	Channel   string   `json:"channel,omitempty"`
+	Index     int      `json:"index"`
+	Total     int      `json:"total"`
+	SeriesID  string   `json:"seriesId,omitempty"`
+	Title     string   `json:"title,omitempty"`
+	Cover     string   `json:"cover,omitempty"`
+	Intro     string   `json:"intro,omitempty"`
+	Tags      []string `json:"tags,omitempty"`
+	EpLabel   string   `json:"epLabel,omitempty"`
+	HasNextEp bool     `json:"hasNextEp,omitempty"`
+	NextEpNum int      `json:"nextEpNum,omitempty"`
+	InMyList  bool     `json:"inMyList,omitempty"`
+	Pending   bool     `json:"pending,omitempty"`
+	Err       string   `json:"err,omitempty"`
+}
+
 // playerEvents is what the player page tells the app.
 type playerEvents struct {
 	step  func(vid string, delta int, ended bool)
@@ -52,6 +72,10 @@ type playerEvents struct {
 	// quality chooses the resolution to play, px the shorter side, while
 	// vid plays at pos.
 	quality func(vid string, px int, pos float64)
+	// feedStep switches to the previous (-1) or next (+1) drama in feed mode.
+	feedStep func(delta int)
+	// feedAction handles actions from the paused feed overlay card.
+	feedAction func(action, value string)
 }
 
 // mediaServer serves the player page and the decrypted episodes to the
@@ -71,6 +95,7 @@ type mediaServer struct {
 
 	mu      sync.Mutex
 	current episodeInfo
+	feed    feedMeta
 	danmaku map[string]*danmakuEntry // by vid
 }
 
@@ -236,6 +261,30 @@ func startMediaServer(lib *library, events playerEvents) (*mediaServer, error) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("POST /feed", func(w http.ResponseWriter, r *http.Request) {
+		if s.events.feedStep != nil {
+			switch r.URL.Query().Get("to") {
+			case "prev":
+				s.events.feedStep(-1)
+			case "next":
+				s.events.feedStep(1)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /feed/state", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		fm := s.feed
+		s.mu.Unlock()
+		writeJSON(w, fm)
+	})
+	mux.HandleFunc("POST /feed/action", func(w http.ResponseWriter, r *http.Request) {
+		if s.events.feedAction != nil {
+			q := r.URL.Query()
+			s.events.feedAction(q.Get("a"), q.Get("v"))
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /progress", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		pos, err1 := strconv.ParseFloat(q.Get("t"), 64)
@@ -268,6 +317,13 @@ func (s *mediaServer) playerURL() string { return s.base + "/player" }
 func (s *mediaServer) setCurrent(info episodeInfo) {
 	s.mu.Lock()
 	s.current = info
+	s.mu.Unlock()
+}
+
+// setFeedMeta records the feed overlay metadata for the player page.
+func (s *mediaServer) setFeedMeta(fm feedMeta) {
+	s.mu.Lock()
+	s.feed = fm
 	s.mu.Unlock()
 }
 
@@ -542,7 +598,42 @@ body.active .track:hover .tip,.track.drag .tip{opacity:1}
   opacity:0;transition:opacity .24s var(--ease-out),background .15s;pointer-events:none}
 body.full.hostfs #ftitle:not(:empty){display:block}
 body.full.active #ftitle{opacity:1;pointer-events:auto}
+body.feed #ftitle{display:none!important}
 #ftitle:hover{background:rgba(64,64,66,.78)}
+/* --- feed mode: full-bleed playback; info card appears top-right ONLY when paused --- */
+#feed-card{position:fixed;top:16px;right:16px;width:min(344px,calc(100vw - 32px));padding:16px;border-radius:16px;
+  background:rgba(20,20,24,.78);-webkit-backdrop-filter:blur(26px) saturate(1.8);backdrop-filter:blur(26px) saturate(1.8);
+  box-shadow:0 16px 48px rgba(0,0,0,.55),inset 0 0 0 .5px rgba(255,255,255,.15);
+  display:none;flex-direction:column;gap:11px;z-index:20;
+  opacity:0;transform:translateY(-8px) scale(.98);pointer-events:none;
+  transition:opacity .22s var(--ease-out),transform .22s var(--ease-out)}
+body.feed #feed-card{display:flex}
+body.feed.paused #feed-card{opacity:1;transform:translateY(0) scale(1);pointer-events:auto}
+.fc-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.fc-chs{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.fc-ch{padding:4px 9px;border-radius:8px;font-size:12px;font-weight:600;background:rgba(255,255,255,.08);color:rgba(255,255,255,.78);transition:background .15s,color .15s}
+.fc-ch:hover{background:rgba(255,255,255,.18);color:#fff}
+.fc-ch.on{background:rgba(229,9,20,.28);color:#ff868c}
+.fc-idx{font-size:11px;font-weight:600;color:rgba(255,255,255,.45);font-variant-numeric:tabular-nums;flex:none}
+.fc-title{margin:0;font-size:18px;font-weight:800;line-height:1.28;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.fc-meta{font-size:12px;font-weight:600;color:rgba(255,176,180,.92);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fc-intro{margin:0;font-size:12.5px;line-height:1.5;color:rgba(225,225,228,.85);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.fc-acts{display:flex;flex-direction:column;gap:8px;margin-top:2px}
+.fc-primary{width:100%;height:38px;border-radius:10px;background:#e50914;color:#fff;font-size:13.5px;font-weight:700;display:flex;align-items:center;justify-content:center;gap:6px;transition:background .15s}
+.fc-primary:hover{background:#f41822}
+.fc-row{display:flex;gap:8px}
+.fc-btn{flex:1;height:34px;border-radius:9px;background:rgba(255,255,255,.12);color:#fff;font-size:12.5px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:5px;transition:background .15s}
+.fc-btn:hover{background:rgba(255,255,255,.22)}
+.fc-btn[disabled]{opacity:.35;pointer-events:none}
+.fc-btn[hidden]{display:none}
+.fc-hint{font-size:11px;color:rgba(255,255,255,.46);line-height:1.4}
+#feed-cover{position:fixed;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;
+  background:#0a0a0c;text-align:center;padding:28px;z-index:15}
+#feed-cover.show{display:flex}
+#feed-cover-bg{position:absolute;inset:-40px;background-size:cover;background-position:center;filter:blur(40px);opacity:.38;transform:scale(1.08);pointer-events:none}
+#feed-cover-fg{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;gap:12px;max-width:460px}
+#feed-cover h2{margin:0;font-size:20px;font-weight:800}
+#feed-cover p{margin:0;font-size:13px;color:rgba(255,255,255,.72)}
 @media (max-width:420px){ .time{display:none} }
 @media (prefers-reduced-motion:reduce){
   #bar,#ctrls{transform:none}
@@ -567,6 +658,42 @@ body.full.active #ftitle{opacity:1;pointer-events:auto}
   <div style="display:flex;gap:12px"><button class="pill" id="replay">重播</button><button class="pill primary" id="endnext">下一集</button></div>
 </div>
 <div id="toast"></div>
+<div id="feed-cover">
+  <div id="feed-cover-bg"></div>
+  <div id="feed-cover-fg">
+    <div class="spinner" id="fc-spin"></div>
+    <h2 id="fc-load-title"></h2>
+    <p id="fc-load-sub"></p>
+    <button class="pill primary" id="fc-retry" hidden>重试</button>
+  </div>
+</div>
+<div id="feed-card">
+  <div class="fc-top">
+    <div class="fc-chs">
+      <button class="fc-ch" data-ch="recommend">推荐</button>
+      <button class="fc-ch" data-ch="real">真人剧</button>
+      <button class="fc-ch" data-ch="comic">漫剧</button>
+      <button class="fc-ch" id="fc-refresh" title="换一批">换一批</button>
+    </div>
+    <span class="fc-idx" id="fc-idx"></span>
+  </div>
+  <h3 class="fc-title" id="fc-title"></h3>
+  <div class="fc-meta" id="fc-meta"></div>
+  <p class="fc-intro" id="fc-intro"></p>
+  <div class="fc-acts">
+    <button class="fc-primary" id="fc-full">追全剧 · 选集观看 (Enter)</button>
+    <div class="fc-row">
+      <button class="fc-btn" id="fc-list">+ 加入片单</button>
+      <button class="fc-btn" id="fc-details">剧集详情</button>
+      <button class="fc-btn" id="fc-next-ep" hidden>下一集</button>
+    </div>
+    <div class="fc-row">
+      <button class="fc-btn" id="fc-prev">↑ 上一部</button>
+      <button class="fc-btn" id="fc-next">↓ 下一部</button>
+    </div>
+  </div>
+  <div class="fc-hint">↑↓ / W S / 滚轮 切剧 · 空格 播放/暂停 · → 长按 2x · F 全屏</div>
+</div>
 <button id="ftitle" title="剧集信息与选集"></button>
 <div id="bar">
   <div id="seek"><div class="track" id="prog"><div class="rail"></div><div class="buf"></div><div class="fill"></div><div class="knob"></div><div class="tip"></div></div></div>
@@ -827,7 +954,7 @@ function exitFS() {
   try { if (fsEl()) (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (_) {}
 }
 function toggleFS() {
-  if (HOST_FS) return post('/fullscreen?to=toggle');
+  if (HOST_FS || feedMode) return post('/fullscreen?to=toggle');
   try {
     if (fsEl()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
     else (root.requestFullscreen || root.webkitRequestFullscreen).call(root);
@@ -964,9 +1091,82 @@ function dmToggle() {
 document.body.classList.toggle('nodm', !dm.on);
 $('dmb').onclick = dmToggle;
 
+let feedMode = false;
+let feedData = null;
+let lastFeedWheel = 0;
+function paintFeed() {
+  document.body.classList.toggle('feed', feedMode);
+  const coverEl = $('feed-cover');
+  if (!feedMode || !feedData || !feedData.active) {
+    coverEl.classList.remove('show');
+    return;
+  }
+  const f = feedData;
+  for (const b of document.querySelectorAll('.fc-ch[data-ch]')) {
+    b.classList.toggle('on', b.dataset.ch === f.channel);
+  }
+  $('fc-idx').textContent = f.total > 0 ? (f.index + 1) + ' / ' + f.total : '';
+  $('fc-title').textContent = f.title || '';
+  const metaParts = [];
+  if (f.epLabel) metaParts.push(f.epLabel);
+  if (f.tags && f.tags.length) metaParts.push(f.tags.slice(0, 3).join(' · '));
+  $('fc-meta').textContent = metaParts.join('  ·  ');
+  $('fc-meta').hidden = !metaParts.length;
+  $('fc-intro').textContent = f.intro || '';
+  $('fc-intro').hidden = !f.intro;
+  $('fc-list').textContent = f.inMyList ? '✓ 已在片单' : '+ 加入片单';
+  $('fc-next-ep').hidden = !f.hasNextEp;
+  if (f.hasNextEp) $('fc-next-ep').textContent = '第 ' + f.nextEpNum + ' 集';
+  $('fc-prev').disabled = f.index <= 0;
+
+  const sameSeriesPlaying = !!(cur && f.seriesId && cur.seriesId === f.seriesId && v.getAttribute('src') && !f.pending && !f.err);
+  if (sameSeriesPlaying) {
+    coverEl.classList.remove('show');
+  } else {
+    $('feed-cover-bg').style.backgroundImage = f.cover ? 'url("' + f.cover.replace(/"/g, '') + '")' : '';
+    $('fc-load-title').textContent = f.title || '正在准备推荐短剧…';
+    if (f.err) {
+      $('fc-spin').hidden = true;
+      $('fc-load-sub').textContent = f.err;
+      $('fc-retry').hidden = false;
+    } else {
+      $('fc-spin').hidden = false;
+      $('fc-load-sub').textContent = f.pending ? '松手即将播放…' : (f.title ? '正在加载第 1 集…' : '正在加载推荐流…');
+      $('fc-retry').hidden = true;
+    }
+    coverEl.classList.add('show');
+  }
+}
 window.smovie = { load, pause: () => { hold.paused = false; holdEnd(true); v.pause(); }, exitFullScreen: exitFS,
   fullScreen: on => document.body.classList.toggle('full', !!on),
+  feedMode: on => { feedMode = !!on; paintFeed(); },
+  feedMeta: m => { feedData = m; if (m && typeof m.active === 'boolean') feedMode = !!m.active; paintFeed(); },
   panel: on => { document.body.classList.toggle('panel', !!on); if (document.body.classList.contains('active')) resetIdle(); }, hostFS: setHostFS };
+const feedCard = $('feed-card');
+for (const evName of ['click', 'dblclick', 'mousedown', 'pointerdown']) {
+  feedCard.addEventListener(evName, e => e.stopPropagation());
+}
+feedCard.addEventListener('mouseenter', () => { overBar = true; });
+feedCard.addEventListener('mouseleave', () => { overBar = false; if (document.body.classList.contains('active')) resetIdle(); });
+for (const b of document.querySelectorAll('.fc-ch[data-ch]')) {
+  b.onclick = () => post('/feed/action?a=channel&v=' + encodeURIComponent(b.dataset.ch));
+}
+$('fc-refresh').onclick = () => post('/feed/action?a=refresh');
+$('fc-full').onclick = () => post('/feed/action?a=open_full');
+$('fc-list').onclick = () => post('/feed/action?a=toggle_list');
+$('fc-details').onclick = () => post('/feed/action?a=details');
+$('fc-next-ep').onclick = () => post('/feed/action?a=next_ep');
+$('fc-prev').onclick = () => post('/feed?to=prev');
+$('fc-next').onclick = () => post('/feed?to=next');
+$('fc-retry').onclick = () => post('/feed/action?a=retry');
+document.addEventListener('wheel', e => {
+  if (!feedMode || Math.abs(e.deltaY) < 20) return;
+  const now = Date.now();
+  if (now - lastFeedWheel < 450) { e.preventDefault(); return; }
+  lastFeedWheel = now;
+  e.preventDefault();
+  post('/feed?to=' + (e.deltaY > 0 ? 'next' : 'prev'));
+}, { passive: false });
 
 // The title opens the panel, and keeps the controls while the pointer is on it.
 $('ftitle').onclick = () => post('/fullscreen?to=panel');
@@ -978,7 +1178,7 @@ $('ftitle').addEventListener('mouseenter', e => {
 $('ftitle').addEventListener('mouseleave', () => { overBar = false; if (document.body.classList.contains('active')) resetIdle(); });
 
 // --- playback ---
-onV('play', () => { show('ended', false); syncPaused(); if (document.body.classList.contains('active')) resetIdle(); });
+onV('play', () => { show('ended', false); syncPaused(); paintFeed(); if (document.body.classList.contains('active')) resetIdle(); });
 onV('volumechange', () => { if (!MUTED) { store.set('volume', v.volume); store.set('muted', v.muted); } });
 onV('ratechange', () => { if (v.readyState && !hold.on) store.set('speed', v.playbackRate); });
 onV('loadedmetadata', () => {
@@ -1043,6 +1243,7 @@ function syncPaused() {
   const shown = !!(v && v.paused && v.getAttribute('src') && !advancing && !(v.ended && goesOn())
     && $('loading').hidden && $('error').hidden && $('ended').hidden);
   document.body.classList.toggle('paused', shown);
+  paintFeed();
 }
 // The controls stay while the pointer is on them, drags or a menu is open.
 let overBar = false;
@@ -1083,6 +1284,9 @@ function speed(d) {
   toast(v.playbackRate + 'x 倍速');
 }
 function key(k, shift) {
+  if (feedMode && !shift && (k === 'ArrowUp' || k === 'w' || k === 'W' || k === 'k' || k === 'K')) { post('/feed?to=prev'); return true; }
+  if (feedMode && !shift && (k === 'ArrowDown' || k === 's' || k === 'S' || k === 'j' || k === 'J')) { post('/feed?to=next'); return true; }
+  if (feedMode && !shift && k === 'Enter') { post('/feed/action?a=open_full'); return true; }
   if (shift && k === 'ArrowRight') step('next');
   else if (shift && k === 'ArrowLeft') step('prev');
   else if (k === ' ') { if (v.paused) { v.play(); toast('播放'); } else { v.pause(); toast('暂停'); } }
@@ -1096,7 +1300,7 @@ function key(k, shift) {
   else if (k === '\\') { v.playbackRate = 1; store.set('speed', 1); toast('1x 倍速'); }
   else if (k === 'f' || k === 'F') toggleFS();
   else if (k === 'd' || k === 'D') dmToggle();
-  else if (k === 'Escape' && HOST_FS) post('/fullscreen?to=off');
+  else if (k === 'Escape' && (HOST_FS || feedMode)) post('/fullscreen?to=off');
   else return false;
   if (document.body.classList.contains('active')) resetIdle();
   return true;
@@ -1380,5 +1584,6 @@ v.volume = store.get('volume', 1); v.muted = MUTED || store.get('muted', false);
 if (CUSTOM) setupControls();
 refreshNav();
 fetch('/current').then(r => r.json()).then(load).catch(() => {});
+fetch('/feed/state').then(r => r.json()).then(m => { if (m && m.active) window.smovie.feedMeta(m); }).catch(() => {});
 </script>
 </body></html>`

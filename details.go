@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -14,9 +16,41 @@ import (
 // showDetails opens the details dialog of a series over the page, as
 // streaming services do for More Info, rather than leave the page.
 func (a *app) showDetails(s hongguo.Series) {
+	var pubAt time.Time
+	var note, heat string
+	upcoming := false
+	if r, ok := a.reservationOf(s.ID); ok && !r.Released {
+		upcoming = true
+		pubAt, note, heat = r.PublishAt, r.ReleaseNote, r.ReserveHeat
+	}
+	a.openDetails(s, upcoming, pubAt, note, heat)
+}
+
+// showUpcomingDetails opens the details dialog in reservation mode for an
+// upcoming drama while still probing episodes in case it has just launched.
+func (a *app) showUpcomingDetails(s hongguo.Series, publishAt time.Time, note, heat string) {
+	if r, ok := a.reservationOf(s.ID); ok {
+		if publishAt.IsZero() {
+			publishAt = r.PublishAt
+		}
+		if note == "" {
+			note = r.ReleaseNote
+		}
+		if heat == "" {
+			heat = r.ReserveHeat
+		}
+	}
+	a.openDetails(s, true, publishAt, note, heat)
+}
+
+func (a *app) openDetails(s hongguo.Series, upcoming bool, publishAt time.Time, note, heat string) {
 	a.detailsOpen = true
 	a.detailsOf = s
 	a.details, a.detailsErr = nil, ""
+	a.detailsUpcoming = upcoming
+	a.detailsPublishAt = publishAt
+	a.detailsReleaseNote = strings.TrimSpace(note)
+	a.detailsReserveHeat = strings.TrimSpace(heat)
 	ep, _ := a.lastEpisode(s.ID)
 	a.detailsRange = ep / epBlock
 	a.scroll("details").Y = 0
@@ -27,10 +61,82 @@ func (a *app) showDetails(s hongguo.Series) {
 			return
 		}
 		if err != nil {
-			a.detailsErr = err.Error()
+			if errors.Is(err, hongguo.ErrNotReleased) {
+				a.detailsUpcoming = true
+				a.detailsErr = ""
+				return
+			}
+			if !a.detailsUpcoming {
+				a.detailsErr = err.Error()
+			}
 			return
 		}
 		a.details = d
+		a.detailsUpcoming = false
+		// If this drama was reserved locally, flip it to released immediately.
+		if idx := a.reservationIndex(s.ID); idx >= 0 && !a.reservations[idx].Released {
+			a.reservations[idx].Released = true
+			a.reservations[idx].ReleasedAt = reservationClock()
+			a.reservations[idx].Seen = true
+			a.reservations[idx].Series = d.Series
+			a.saveReservations()
+		}
+	})
+}
+
+func (a *app) isDetailsUpcoming() bool {
+	return a.details == nil && a.detailsUpcoming
+}
+
+func (a *app) detailsUpcomingStatus(c *ui.Context, s hongguo.Series) {
+	r, reserved := a.reservationOf(s.ID)
+	pubAt := a.detailsPublishAt
+	note := a.detailsReleaseNote
+	if reserved {
+		if pubAt.IsZero() {
+			pubAt = r.PublishAt
+		}
+		if note == "" {
+			note = r.ReleaseNote
+		}
+	}
+	countdown := formatCountdown(pubAt, reservationClock())
+	ui.Row(c.Key("details-upcoming-card")).Padding(18, 20).Radius(12).Gap(16).AlignItems(ui.Center).
+		Background(rgba(255, 255, 255, 10)).Border(1, rgba(255, 255, 255, 24)).Children(func() {
+		ico := iconCalendar
+		icoColor := colorMuted
+		if reserved {
+			ico = iconBellRing
+			icoColor = colorRed
+		}
+		ui.Box(c).Size(44, 44).Radius(22).Shrink(0).Center().Background(rgba(229, 9, 20, 32)).Children(func() {
+			ui.Icon(c, ico).Size(22, 22).TextColor(icoColor)
+		})
+		ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+			heading := "该剧暂未上线，可预约上架提醒"
+			if reserved {
+				heading = "已开启本地上架监控"
+			}
+			if countdown != "" {
+				heading += " · " + countdown
+			}
+			ui.Text(c, heading).FontSize(15).FontWeight(700).TextColor(colorWhite)
+			sub := "无需登录账号，App 将在后台自动定时检查，上架第一时间发送桌面与站内提醒。"
+			if reserved && !r.LastChecked.IsZero() {
+				sub = fmt.Sprintf("预计 %s · 上次检查 %s", formatReleaseTime(pubAt, note), r.LastChecked.Local().Format("15:04"))
+			}
+			ui.Text(c, sub).FontSize(12).TextColor(colorMuted)
+		})
+		if reserved {
+			btnLabel := "立即检查"
+			if a.reserveChecking {
+				btnLabel = "检查中…"
+			}
+			btn := ui.Button(c.Key("details-check-now"), btnLabel).Disabled(a.reserveChecking)
+			if btn.Clicked() {
+				a.checkReservations(true)
+			}
+		}
 	})
 }
 
@@ -88,11 +194,27 @@ func (a *app) detailsHeader(c *ui.Context, s hongguo.Series, pw float32) {
 			})
 			ui.Column(c).Grow(1).MinWidth(0).Gap(14).Children(func() {
 				ui.Text(c, s.Title).FontSize(30).FontWeight(800).LineHeight(1.2).MaxLines(3)
+				if a.isDetailsUpcoming() {
+					ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+						ui.Text(c, "即将上线").FontSize(12).FontWeight(700).Padding(2, 8).Radius(4).
+							Background(colorRed).TextColor(colorWhite)
+						ui.Text(c, formatReleaseTime(a.detailsPublishAt, a.detailsReleaseNote)).FontSize(13).FontWeight(600).
+							TextColor(rgba(255, 180, 180, 255))
+						if a.detailsReserveHeat != "" {
+							ui.Box(c).Size(4, 4).Radius(2).Background(colorFaint)
+							ui.Text(c, a.detailsReserveHeat).FontSize(13).TextColor(colorMuted)
+						}
+					})
+				}
 				metaRow(c, s, 13)
 				if s.Intro != "" {
 					ui.Text(c, s.Intro).FontSize(14).TextColor(rgba(220, 220, 220, 255)).LineHeight(1.6).MaxLines(6).Selectable()
 				}
 				ui.Row(c).Gap(12).AlignItems(ui.Center).Margin(6, 0, 0, 0).Children(func() {
+					if a.isDetailsUpcoming() {
+						a.reservePill(c, "details-reserve", s, a.detailsPublishAt, a.detailsReleaseNote, a.detailsReserveHeat, true)
+						return
+					}
 					label := "播放"
 					if w, ok := a.watchOf(s.ID); ok {
 						label = fmt.Sprintf("继续第 %d 集", w.Episode+1)
@@ -111,8 +233,12 @@ func (a *app) detailsHeader(c *ui.Context, s hongguo.Series, pw float32) {
 }
 
 // detailsEpisodes lists the episodes, to start at any, marking those
-// watched.
+// watched. For upcoming dramas, it renders the local reservation monitor card.
 func (a *app) detailsEpisodes(c *ui.Context, s hongguo.Series) {
+	if a.isDetailsUpcoming() {
+		a.detailsUpcomingStatus(c, s)
+		return
+	}
 	ui.Column(c.Key("details-eps")).Gap(12).Children(func() {
 		ui.Row(c).AlignItems(ui.End).Gap(12).Children(func() {
 			ui.Text(c, "选集").FontSize(20).FontWeight(700)

@@ -47,23 +47,32 @@ func TestSeasonCache(t *testing.T) {
 	}
 }
 
-func TestSeasonCacheDropsUnreleasedSeasons(t *testing.T) {
+func TestSeasonCacheKeepsUpcomingAndAlbumsDropUnreleased(t *testing.T) {
 	configOverride = t.TempDir()
 	a := newApp()
 	v := []hongguo.Season{
+		{Series: hongguo.Series{ID: "7710256822552103997", Title: "符仙人第十六季", EpisodeCount: 270, EpisodeLabel: "全270集"}, Index: 16},
 		{Series: hongguo.Series{ID: "7710256822552103998", Title: "符仙人第十七季", EpisodeCount: 290, EpisodeLabel: "全290集"}, Index: 17},
-		{Series: hongguo.Series{ID: "7711670675403983897", Title: "符仙人第十八季", EpisodeCount: 0, EpisodeLabel: ""}, Index: 18},
+		{Series: hongguo.Series{ID: "7711670675403983897", Title: "符仙人第十八季", EpisodeCount: 0, EpisodeLabel: ""}, Index: 18, Upcoming: true},
 	}
 	a.cacheSeasons("7667228805131406360", v)
-	saveAlbums([]followed{{AlbumID: "7667228805131406360", Seasons: v, Seen: 2, Added: time.Now()}})
+	saveAlbums([]followed{{AlbumID: "7667228805131406360", Seasons: v, Seen: 3, Added: time.Now()}})
 	time.Sleep(100 * time.Millisecond)
 
 	b := newApp()
-	if got := b.seasonCache()["7667228805131406360"]; len(got) != 1 || got[0].ID != "7710256822552103998" {
-		t.Fatalf("expected cached unreleased season to be pruned, got %+v", got)
+	got := b.seasonCache()["7667228805131406360"]
+	if len(got) != 3 {
+		t.Fatalf("expected cached seasons to keep upcoming reservable season, got %+v", got)
 	}
-	if len(b.albums) != 1 || len(b.albums[0].Seasons) != 1 || b.albums[0].Seen != 1 {
-		t.Fatalf("expected followed album unreleased season to be pruned and Seen clamped, got %+v", b.albums)
+	ordered := orderSeasonsForDisplay(got)
+	if ordered[0].Index != 18 || !isSeasonUpcoming(ordered[0]) {
+		t.Fatalf("expected upcoming reservable season 18 first, got %+v", ordered)
+	}
+	if ordered[1].Index != 17 || ordered[2].Index != 16 {
+		t.Fatalf("expected playable seasons sorted descending (17 then 16), got %+v", ordered)
+	}
+	if len(b.albums) != 1 || len(b.albums[0].Seasons) != 2 || b.albums[0].Seen != 2 {
+		t.Fatalf("expected followed album to keep only playable seasons and clamp Seen, got %+v", b.albums)
 	}
 }
 

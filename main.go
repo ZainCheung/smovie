@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -68,12 +69,44 @@ type app struct {
 	episodeCache map[string]*hongguo.Detail // by series ID
 
 	// The details dialog.
-	detailsOpen  bool
-	detailsOf    hongguo.Series
-	details      *hongguo.Detail
-	detailsErr   string
-	detailsSeq   int
-	detailsRange int
+	detailsOpen        bool
+	detailsOf          hongguo.Series
+	details            *hongguo.Detail
+	detailsErr         string
+	detailsSeq         int
+	detailsRange       int
+	detailsUpcoming    bool
+	detailsPublishAt   time.Time
+	detailsReleaseNote string
+	detailsReserveHeat string
+
+	// Local reservations & release monitor (account-free).
+	reservations          []reservation
+	reserveChecking       bool
+	reserveMonitorStarted bool
+	pendingNotice         *toastNotice
+
+	// Upcoming page (release calendar & official reservation charts).
+	upcomingMode         string
+	calendarDates        []string
+	calendarDate         string
+	calendarFeeds        map[string]*calendarFeed
+	calendarBootstrapped bool
+	calendarBootLoading  bool
+	subscribeBoard       string
+	subscribeFeeds       map[string]*subscribeRankFeed
+
+	// Vertical short-drama feed mode.
+	feedChannel       string
+	discoverStreams   map[string]*discoverStream
+	feedPlaySeq       int
+	feedPendingPlay   bool
+	feedDebounceTimer *time.Timer
+	feedPrefetchTimer *time.Timer
+	feedWheelAt       time.Time
+
+	// uiTestMu serializes headless test callbacks when a.win is nil.
+	uiTestMu sync.Mutex
 
 	saved      settings // as last saved
 	videoCache int      // index of videoCacheSizes
@@ -164,9 +197,16 @@ func newApp() *app {
 		theme:          netflixTheme(),
 		history:        loadHistory(),
 		myList:         loadMyList(),
+		reservations:   loadReservations(),
 		albums:         loadAlbums(),
 		genre:          map[string]string{},
 		board:          hongguo.Rankings[0].Slug,
+		upcomingMode:   "calendar",
+		subscribeBoard: hongguo.SubscribeBoards[0].Content,
+		calendarFeeds:  map[string]*calendarFeed{},
+		subscribeFeeds: map[string]*subscribeRankFeed{},
+		feedChannel:    hongguo.FeedChannels[0].Slug,
+		discoverStreams: map[string]*discoverStream{},
 		seasons:        map[string]*loaded[[]hongguo.Season]{},
 		episodeCache:   map[string]*hongguo.Detail{},
 		infos:          map[string]*loaded[hongguo.SeriesInfo]{},
@@ -332,7 +372,9 @@ func (a *app) search(q string) {
 
 // go_ shows a page.
 func (a *app) go_(page string) {
-	if a.page == "watch" && page != "watch" {
+	if a.page == "feed" && page != "feed" {
+		a.leaveFeed(page == "watch")
+	} else if a.page == "watch" && page != "watch" && page != "feed" {
 		a.tellPlayer("smovie.pause", nil) // as streaming apps do on leaving the player
 	}
 	if page != "watch" {
@@ -341,7 +383,11 @@ func (a *app) go_(page string) {
 	if page == "settings" && a.page != "settings" {
 		a.measureUsage()
 	}
+	prev := a.page
 	a.page = page
+	if page == "feed" && prev != "feed" {
+		a.enterFeed()
+	}
 }
 
 // watchOf returns the history of the series, if it was played.
@@ -373,11 +419,16 @@ func (a *app) open(s hongguo.Series) { a.openAt(s, -1) }
 // where the user left it.
 func (a *app) openAt(s hongguo.Series, ep int) {
 	a.detailsOpen = false
+	if a.page == "feed" {
+		a.leaveFeed(false)
+	}
 	if a.page != "watch" {
 		a.backTo = a.page
 	}
 	a.page = "watch"
-	a.player.Focus() // the player takes the keys, as streaming apps' do
+	if a.player != nil {
+		a.player.Focus() // the player takes the keys, as streaming apps' do
+	}
 	if a.series != nil && a.series.ID == s.ID {
 		if ep >= 0 && a.detail != nil && ep != a.current {
 			a.play(min(ep, len(a.detail.VIDs)-1))
@@ -410,6 +461,9 @@ func (a *app) openAt(s hongguo.Series, ep int) {
 	})
 }
 
+// fetchEpisodes is hongguo.Episodes; tests stand in for it.
+var fetchEpisodes = hongguo.Episodes
+
 // episodes loads the episodes of a series, once, and gives them to done
 // on the main thread.
 func (a *app) episodes(s hongguo.Series, done func(*hongguo.Detail, error)) {
@@ -420,8 +474,8 @@ func (a *app) episodes(s hongguo.Series, done func(*hongguo.Detail, error)) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		d, err := hongguo.Episodes(ctx, s.ID)
-		a.win.Update(func() {
+		d, err := fetchEpisodes(ctx, s.ID)
+		a.runOnUI(func() {
 			if err == nil {
 				if d.Intro == "" {
 					d.Intro = s.Intro
@@ -472,11 +526,14 @@ func (a *app) playAt(index int, start float64) {
 	a.lib.setPlaying(key)
 	a.server.setCurrent(info)
 	a.tellPlayer("smovie.load", info)
+	if a.page == "feed" {
+		a.syncFeedMeta()
+	}
 	a.playSeq++
 	seq := a.playSeq
 	go func() {
 		<-j.done
-		a.win.Update(func() {
+		a.runOnUI(func() {
 			if seq != a.playSeq || j.err != nil {
 				return
 			}
@@ -489,7 +546,7 @@ func (a *app) playAt(index int, start float64) {
 			n := a.lib.ensure(a.mediaKey(a.detail.VIDs[next]))
 			go func() {
 				<-n.done
-				a.win.Update(func() {
+				a.runOnUI(func() {
 					if seq == a.playSeq && n.err == nil && a.detail != nil {
 						a.tellPlayer("smovie.preroll", a.episode(next, a.resumeAt(next)))
 					}
@@ -594,8 +651,8 @@ func (a *app) hostFullScreen() bool { return runtime.GOOS != "darwin" || a.panel
 // "panel" to open or close the panel beside it. "off" closes the panel
 // first, as Escape does.
 func (a *app) fullScreen(to string) {
-	a.win.Update(func() {
-		if !a.hostFullScreen() {
+	a.runOnUI(func() {
+		if !a.hostFullScreen() && a.page != "feed" {
 			return
 		}
 		switch to {
@@ -622,31 +679,37 @@ func (a *app) setFullPanel(on bool) {
 	}
 	a.fullPanel = on
 	a.tellPlayer("smovie.panel", on)
-	a.win.Invalidate()
+	if a.win != nil {
+		a.win.Invalidate()
+	}
 }
 
 // setPlayerFull shows the player alone over the whole screen, or leaves
 // that. It runs on the main thread.
 func (a *app) setPlayerFull(on bool) {
-	if on == a.playerFull || on && a.page != "watch" {
+	if on == a.playerFull || on && a.page != "watch" && a.page != "feed" {
 		return
 	}
 	a.playerFull = on
 	a.setFullPanel(false)
 	a.tellPlayer("smovie.fullScreen", on)
 	if on {
-		a.windowedBefore = !a.win.IsFullScreen()
-		if a.windowedBefore {
-			a.win.SetFullScreen(true)
+		if a.win != nil {
+			a.windowedBefore = !a.win.IsFullScreen()
+			if a.windowedBefore {
+				a.win.SetFullScreen(true)
+			}
 		}
 	} else {
-		if a.windowedBefore {
+		if a.windowedBefore && a.win != nil {
 			a.win.SetFullScreen(false)
 		}
 		// The <video>'s own full screen button put the page in full screen.
 		a.tellPlayer("smovie.exitFullScreen", nil)
 	}
-	a.win.Invalidate()
+	if a.win != nil {
+		a.win.Invalidate()
+	}
 }
 
 func (a *app) meta(vid string, w, h int) {
@@ -705,7 +768,16 @@ func main() {
 	if a.signerURL != "" {
 		_ = hongguo.SetSignerConfig(a.signerURL, a.signerToken)
 	}
-	srv, err := startMediaServer(a.lib, playerEvents{step: a.step, retry: a.retry, meta: a.meta, progress: a.progress, fullScreen: a.fullScreen, quality: a.setQuality})
+	srv, err := startMediaServer(a.lib, playerEvents{
+		step:       a.step,
+		retry:      a.retry,
+		meta:       a.meta,
+		progress:   a.progress,
+		fullScreen: a.fullScreen,
+		quality:    a.setQuality,
+		feedStep:   a.feedStepFromPlayer,
+		feedAction: a.feedActionFromPlayer,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -716,6 +788,9 @@ func main() {
 	// so Windows title bars/borders, menus, and embedded web views match it even
 	// when the OS is in light mode.
 	mygo.Theme.SetSource(mygo.ThemeDark)
+	mygo.App.OnNotificationClick(func(id string) {
+		a.handleNotificationClick(id)
+	})
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:             "红果短剧",
@@ -758,6 +833,7 @@ func main() {
 			a.ensureFeed(cat.Slug)
 		}
 		a.watchUpdates()
+		a.startReservationMonitor()
 		a.checkForUpdateOnLaunch()
 		a.checkForProtocolUpdateOnLaunch()
 		if onReady != nil {

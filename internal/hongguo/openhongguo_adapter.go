@@ -470,11 +470,6 @@ func seasonsViaOpenhongguo(ctx context.Context, seed Series, albumID string) ([]
 		if !seriesIDPattern.MatchString(ms.SeriesID) || seen[ms.SeriesID] {
 			continue
 		}
-		// Skip upcoming/unreleased seasons that have no published episodes yet,
-		// unless it is the seed series currently being viewed.
-		if ms.EpisodeCount <= 0 && ms.SeriesID != seed.ID {
-			continue
-		}
 		seen[ms.SeriesID] = true
 		idx := ms.Index
 		if idx <= 0 {
@@ -483,7 +478,7 @@ func seasonsViaOpenhongguo(ctx context.Context, seed Series, albumID string) ([]
 		if idx <= 0 {
 			idx = i + 1
 		}
-		cover := ohgSafeCoverURL(ms.CoverURL)
+		cover := publicCoverURL("", ms.CoverURL)
 		title := strings.TrimSpace(ms.Title)
 		epCount := ms.EpisodeCount
 		epLabel := ""
@@ -504,6 +499,7 @@ func seasonsViaOpenhongguo(ctx context.Context, seed Series, albumID string) ([]
 				epLabel = seed.EpisodeLabel
 			}
 		}
+		upcoming := epCount <= 0 && epLabel == "" && ms.SeriesID != seed.ID
 		out = append(out, Season{
 			Series: Series{
 				ID:           ms.SeriesID,
@@ -512,7 +508,8 @@ func seasonsViaOpenhongguo(ctx context.Context, seed Series, albumID string) ([]
 				EpisodeCount: epCount,
 				EpisodeLabel: epLabel,
 			},
-			Index: idx,
+			Index:    idx,
+			Upcoming: upcoming,
 		})
 	}
 	if len(out) == 0 {
@@ -683,6 +680,11 @@ func episodesViaOpenhongguo(ctx context.Context, seriesID string) (*Detail, erro
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if errors.Is(err, sdk.ErrAnonymousLimited) {
+			if s, sErr := c.GetSeries(ctx, seriesID); sErr == nil && s != nil && s.EpisodeCount == 0 && strings.TrimSpace(s.Title) != "" {
+				return nil, ErrNotReleased
+			}
 		}
 		return nil, err
 	}

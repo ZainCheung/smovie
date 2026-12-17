@@ -16,8 +16,9 @@ import (
 // a drama's seasons under one album, as its 系列剧 tab shows.
 type Season struct {
 	Series
-	Index int    // 1 for the first season
-	Heat  string // "9667万热度"
+	Index    int    // 1 for the first season
+	Heat     string // "9667万热度"
+	Upcoming bool   `json:",omitempty"` // true for an unreleased/reservable next season
 }
 
 const detailAPI = appAPIBase + "/novel/player/multi_video_detail/preload/v1"

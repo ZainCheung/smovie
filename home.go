@@ -50,6 +50,7 @@ func (a *app) homePage(c *ui.Context) {
 		a.continueRow(c)
 		a.myListRow(c)
 		a.rankRow(c)
+		a.upcomingHomeRow(c)
 		titles := map[string]string{"real-drama": "热播真人剧", "comic-drama": "人气漫剧", "ai-drama": "AI 剧场"}
 		for _, cat := range hongguo.Categories {
 			f := a.feed(cat.Slug)
