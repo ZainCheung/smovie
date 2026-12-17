@@ -11,16 +11,29 @@ import (
 // where it was left, to pick up or to remove, as streaming services'
 // viewing activity.
 func (a *app) historyPage(c *ui.Context) {
+	if a.historyTab == "" {
+		a.historyTab = "normal"
+	}
+	isFeed := a.historyTab == "feed"
+	items := a.history
+	if isFeed {
+		items = a.feedHistory
+	}
 	ui.Column(c).Gap(18).Padding(navHeight+28, pagePad, 56, pagePad).Children(func() {
-		ui.Row(c).AlignItems(ui.End).Gap(12).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(14).Wrap().Children(func() {
 			ui.Text(c, "观看记录").FontSize(28).FontWeight(800)
-			if n := len(a.history); n > 0 {
-				ui.Textf(c, "共 %d 部", n).FontSize(13).TextColor(colorFaint)
-			}
+			ui.Row(c.Key("history-tabs")).Gap(4).AlignItems(ui.Center).Children(func() {
+				if chip(c, "htab-normal", fmt.Sprintf("正常观看 (%d)", len(a.history)), !isFeed).Clicked() {
+					a.historyTab = "normal"
+				}
+				if chip(c, "htab-feed", fmt.Sprintf("刷剧记录 (%d)", len(a.feedHistory)), isFeed).Clicked() {
+					a.historyTab = "feed"
+				}
+			})
 			ui.Spacer(c)
-			if len(a.history) > 0 {
-				clear := ui.ButtonBase(c.Key("clear-all")).Row().AlignItems(ui.Center).Gap(6).Padding(7, 14).Radius(6).Label("清空全部")
-				clear.Background(rgba(255, 255, 255, 18+28*b2f(clear.Hovered())))
+			if len(items) > 0 {
+				clear := ui.ButtonBase(c.Key("clear-all")).Row().AlignItems(ui.Center).Gap(6).Padding(7, 14).Radius(8).Label("清空全部")
+				clear.Background(rgba(255, 255, 255, 18+24*b2f(clear.Hovered()))).Border(1, rgba(255, 255, 255, 32))
 				clear.Children(func() {
 					ui.Icon(c, iconTrash).Size(15, 15).TextColor(colorMuted)
 					ui.Text(c, "清空全部").FontSize(13).TextColor(colorMuted)
@@ -30,32 +43,50 @@ func (a *app) historyPage(c *ui.Context) {
 				}
 			}
 		})
-		if ui.AlertDialog(c, &a.confirmClear, "清空观看记录？", "所有剧集的观看进度都会被删除，且无法恢复。", "取消", "清空") == 1 {
-			a.forgetAll()
+		clearTitle := "清空观看记录？"
+		clearDesc := "所有剧集的观看进度都会被删除，且无法恢复。"
+		if isFeed {
+			clearTitle = "清空刷剧记录？"
+			clearDesc = "所有刷剧流的观看记录都会被删除，不影响正常观看记录。"
 		}
-		if len(a.history) == 0 {
+		if ui.AlertDialog(c, &a.confirmClear, clearTitle, clearDesc, "取消", "清空") == 1 {
+			if isFeed {
+				a.forgetAllFeed()
+			} else {
+				a.forgetAll()
+			}
+		}
+		if len(items) == 0 {
 			ui.Column(c).Padding(100, 0).Center().Gap(14).Children(func() {
 				ui.Icon(c, iconClock).Size(44, 44).TextColor(colorFaint)
-				ui.Text(c, "还没有观看记录").FontSize(16).TextColor(colorMuted)
-				if bigButton(c, "go-home", iconPlayFill, "去首页看看", true).Clicked() {
-					a.go_("home")
+				emptyMsg := "还没有观看记录"
+				if isFeed {
+					emptyMsg = "还没有刷剧记录"
+				}
+				ui.Text(c, emptyMsg).FontSize(16).TextColor(colorMuted)
+				if bigButton(c, "go-home", iconPlayFill, map[bool]string{true: "去刷剧看看", false: "去首页看看"}[isFeed], true).Clicked() {
+					if isFeed {
+						a.go_("feed")
+					} else {
+						a.go_("home")
+					}
 				}
 			})
 			return
 		}
 		now := time.Now()
 		day := ""
-		for _, w := range a.history {
+		for _, w := range items {
 			if d := dayLabel(w.Updated, now); d != day {
 				day = d
 				ui.Text(c, d).FontSize(14).FontWeight(700).TextColor(colorMuted).Margin(10, 0, 0, 0)
 			}
-			a.historyRow(c, w, now)
+			a.historyRow(c, w, now, isFeed)
 		}
 	})
 }
 
-func (a *app) historyRow(c *ui.Context, w watched, now time.Time) {
+func (a *app) historyRow(c *ui.Context, w watched, now time.Time, isFeed bool) {
 	id := w.Series.ID
 	row := ui.Row(c.Key("h-"+id)).AlignItems(ui.Center).Gap(18).Padding(10, 12).Radius(8).
 		Cursor(ui.CursorPointer).Label(w.Series.Title)
@@ -105,7 +136,11 @@ func (a *app) historyRow(c *ui.Context, w watched, now time.Time) {
 			ui.Icon(c, iconClose).Size(16, 16).TextColor(map[bool]ui.Color{true: colorWhite, false: colorMuted}[del.Hovered()])
 		})
 		if del.Clicked() {
-			a.forget(c, id)
+			if isFeed {
+				a.forgetFeed(c, id)
+			} else {
+				a.forget(c, id)
+			}
 		}
 	})
 }

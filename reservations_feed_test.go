@@ -375,6 +375,158 @@ func TestSeasonsPanelOrderDescendingWithUpcomingFirst(t *testing.T) {
 	}
 }
 
+func TestHomeContinueTabsAndSeparateFeedHistory(t *testing.T) {
+	oldResolve := resolvePlay
+	t.Cleanup(func() { resolvePlay = oldResolve })
+	resolvePlay = func(ctx context.Context, vid string, maxPx int) (*hongguo.PlayInfo, error) {
+		return nil, context.Canceled
+	}
+
+	a := newTestUIApp(t)
+	t.Cleanup(func() {
+		a.cancelFeedTimers()
+		time.Sleep(30 * time.Millisecond)
+	})
+
+	listedSeries := hongguo.Series{ID: "880001", Title: "片单在追剧", EpisodeCount: 80}
+	unlistedSeries := hongguo.Series{ID: "880002", Title: "普通路过剧", EpisodeCount: 60}
+	feedSeries := hongguo.Series{ID: "880003", Title: "抖音刷到的剧", EpisodeCount: 90}
+
+	a.myList = []listed{{Series: listedSeries, Added: time.Now()}}
+	a.history = []watched{
+		{Series: unlistedSeries, Episode: 1, Total: 60, Updated: time.Now()},
+		{Series: listedSeries, Episode: 5, Total: 80, Updated: time.Now().Add(-time.Minute)},
+	}
+
+	// Playing inside feed mode writes ONLY to feedHistory, never polluting normal history.
+	a.page = "feed"
+	a.detail = &hongguo.Detail{Series: feedSeries, VIDs: []string{"50001", "50002"}}
+	a.play(0)
+	if len(a.feedHistory) != 1 || a.feedHistory[0].Series.ID != feedSeries.ID {
+		t.Fatalf("expected feed play recorded in feedHistory, got %+v", a.feedHistory)
+	}
+	for _, w := range a.history {
+		if w.Series.ID == feedSeries.ID {
+			t.Fatal("feed playback must not pollute normal watch history")
+		}
+	}
+
+	// Home continueRow defaults to "片单在追" (only listedSeries shown).
+	a.page = "home"
+	tt := ui.NewTester(func(c *ui.Context) {
+		c.SetTheme(a.theme)
+		ui.Scroll(c).Fill().Children(func() { a.continueRow(c) })
+	}, 1280, 500)
+	tt.Frame()
+	if !tt.HasText("片单在追") || !tt.HasText("全部观看") || !tt.HasText("刷剧记录") {
+		t.Fatalf("expected continue tabs on home page, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("片单在追剧") || tt.HasText("普通路过剧") || tt.HasText("抖音刷到的剧") {
+		t.Fatalf("expected default tab to show only My List series, texts=%v", tt.Texts())
+	}
+
+	// Switching to "全部观看" shows unlisted normal history too, still without feed history.
+	if err := tt.Click("全部观看"); err != nil {
+		t.Fatalf("click 全部观看: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("普通路过剧") || tt.HasText("抖音刷到的剧") {
+		t.Fatalf("expected 全部观看 to show normal history without feed history, texts=%v", tt.Texts())
+	}
+
+	// Switching to "刷剧记录" shows isolated feed history.
+	if err := tt.Click("刷剧记录"); err != nil {
+		t.Fatalf("click 刷剧记录: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("抖音刷到的剧") || tt.HasText("片单在追剧") {
+		t.Fatalf("expected 刷剧记录 to show feed history only, texts=%v", tt.Texts())
+	}
+}
+
+func TestReservationsSortedByReleaseAndCalendarView(t *testing.T) {
+	oldClock := reservationClock
+	t.Cleanup(func() { reservationClock = oldClock })
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.Local)
+	reservationClock = func() time.Time { return now }
+
+	a := newTestUIApp(t)
+	t.Cleanup(func() { reserveWG.Wait() })
+
+	later := reservation{
+		Series:    hongguo.Series{ID: "990001", Title: "较晚新剧"},
+		PublishAt: time.Date(2026, 12, 22, 10, 0, 0, 0, time.Local),
+		Added:     now.Add(-2 * time.Hour),
+	}
+	sooner := reservation{
+		Series:    hongguo.Series{ID: "990002", Title: "明天新剧"},
+		PublishAt: time.Date(2026, 12, 19, 0, 10, 0, 0, time.Local),
+		Added:     now.Add(-time.Hour),
+	}
+	undated := reservation{
+		Series: hongguo.Series{ID: "990003", Title: "待定新剧"},
+		Added:  now.Add(-3 * time.Hour),
+	}
+	a.reservations = []reservation{undated, later, sooner}
+
+	ordered := orderReservationsByRelease(a.reservations)
+	if ordered[0].Series.ID != "990002" || ordered[1].Series.ID != "990001" || ordered[2].Series.ID != "990003" {
+		t.Fatalf("expected chronological order (sooner -> later -> undated), got %+v", ordered)
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		c.SetTheme(a.theme)
+		ui.Box(c).Fill().Children(func() {
+			ui.Scroll(c).Fill().Children(func() { a.myListPage(c) })
+			a.reserveCalendarDialog(c)
+		})
+	}, 1280, 900)
+	tt.Frame()
+
+	rSoon, ok1 := tt.Find("明天新剧")
+	rLate, ok2 := tt.Find("较晚新剧")
+	rTBD, ok3 := tt.Find("待定新剧")
+	if !ok1 || !ok2 || !ok3 || !(rSoon.X < rLate.X && rLate.X < rTBD.X) {
+		t.Fatalf("expected cards sorted left-to-right by release time, ok=%v/%v/%v rects=%+v/%+v/%+v",
+			ok1, ok2, ok3, rSoon, rLate, rTBD)
+	}
+
+	// Click "更新日历" to open monthly calendar dialog.
+	if err := tt.Click("更新日历"); err != nil {
+		t.Fatalf("click 更新日历: %v", err)
+	}
+	tt.Frame()
+	if !a.reserveCalOpen || a.reserveCalSelected != "2026-12-19" {
+		t.Fatalf("expected calendar opened on earliest upcoming date 2026-12-19, open=%v selected=%q",
+			a.reserveCalOpen, a.reserveCalSelected)
+	}
+	if !tt.HasText("预约更新日历") || !tt.HasText("2026年12月") || !tt.HasText("上线时间待定 (1 部)") {
+		t.Fatalf("expected monthly calendar UI, texts=%v", tt.Texts())
+	}
+
+	// Clicking Dec 22 switches the day schedule panel to 较晚新剧.
+	if err := tt.Click("12月22日"); err != nil {
+		t.Fatalf("click 12月22日: %v", err)
+	}
+	tt.Frame()
+	if a.reserveCalSelected != "2026-12-22" {
+		t.Fatalf("expected selected date 2026-12-22, got %q", a.reserveCalSelected)
+	}
+
+	// Adding many undated items makes the right schedule pane scrollable (MaxY > 0)
+	// instead of overflowing out of the dialog bounds.
+	for i := 0; i < 10; i++ {
+		a.reservations = append(a.reservations, reservation{
+			Series: hongguo.Series{ID: "99100" + string(rune('0'+i)), Title: "待定剧" + string(rune('A'+i))},
+			Added:  now,
+		})
+	}
+	tt.Frame()
+	if st := a.scroll("reserve-cal-day"); st.MaxY <= 0 {
+		t.Fatalf("expected reserve calendar right list to be scrollable (MaxY > 0), got MaxY=%.1f", st.MaxY)
+	}
+}
+
 func waitUntil(t *testing.T, a *app, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

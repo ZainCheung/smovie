@@ -105,7 +105,7 @@ func (a *app) rankRow(c *ui.Context) {
 	f := a.ensureFeed(key)
 	ui.Column(c.Key("row-rank")).Gap(6).Children(func() {
 		ui.Row(c).Padding(0, pagePad).AlignItems(ui.Center).Gap(16).Wrap().Children(func() {
-			ui.Row(c).AlignItems(ui.End).Gap(10).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(12).Children(func() {
 				ui.Text(c, "热播榜").FontSize(20).FontWeight(700)
 				if linkButton(c, "rank-more", "完整榜单").Clicked() {
 					a.go_("rank")

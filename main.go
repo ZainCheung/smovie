@@ -63,7 +63,10 @@ type app struct {
 	images *imageCache
 
 	history      []watched
-	confirmClear bool // asking whether to empty the history
+	feedHistory  []watched
+	continueTab  string // "mylist" (default), "all", "feed"
+	historyTab   string // "normal" (default), "feed"
+	confirmClear bool   // asking whether to empty the history
 
 	myList       []listed
 	episodeCache map[string]*hongguo.Detail // by series ID
@@ -85,6 +88,9 @@ type app struct {
 	reserveChecking       bool
 	reserveMonitorStarted bool
 	pendingNotice         *toastNotice
+	reserveCalOpen        bool
+	reserveCalMonth       time.Time
+	reserveCalSelected    string
 
 	// Upcoming page (release calendar & official reservation charts).
 	upcomingMode         string
@@ -195,8 +201,11 @@ func newApp() *app {
 		scrolls:        map[string]*ui.ScrollState{},
 		lib:            newLibrary(),
 		theme:          netflixTheme(),
-		history:        loadHistory(),
-		myList:         loadMyList(),
+		history:         loadHistory(),
+		feedHistory:     loadFeedHistory(),
+		continueTab:     "mylist",
+		historyTab:      "normal",
+		myList:          loadMyList(),
 		reservations:   loadReservations(),
 		albums:         loadAlbums(),
 		genre:          map[string]string{},
@@ -400,10 +409,31 @@ func (a *app) watchOf(id string) (watched, bool) {
 	return watched{}, false
 }
 
+// feedWatchOf returns the feed-mode watch record of the series, if any.
+func (a *app) feedWatchOf(id string) (watched, bool) {
+	for _, w := range a.feedHistory {
+		if w.Series.ID == id {
+			return w, true
+		}
+	}
+	return watched{}, false
+}
+
 // lastEpisode is the episode index a series picks up at: where it was
 // left, or the first again once it was watched to its end.
 func (a *app) lastEpisode(id string) (int, bool) {
 	w, ok := a.watchOf(id)
+	if !ok || w.Finished {
+		return 0, ok
+	}
+	return w.Episode, true
+}
+
+func (a *app) lastFeedEpisode(id string) (int, bool) {
+	if ep, ok := a.lastEpisode(id); ok {
+		return ep, true
+	}
+	w, ok := a.feedWatchOf(id)
 	if !ok || w.Finished {
 		return 0, ok
 	}
@@ -518,8 +548,13 @@ func (a *app) playAt(index int, start float64) {
 	if start < 0 {
 		start = a.resumeAt(index)
 	}
-	a.history = recordWatch(a.history, a.detail.Series, index, len(a.detail.VIDs))
-	saveHistory(append([]watched(nil), a.history...))
+	if a.page == "feed" {
+		a.feedHistory = recordWatch(a.feedHistory, a.detail.Series, index, len(a.detail.VIDs))
+		saveFeedHistory(append([]watched(nil), a.feedHistory...))
+	} else {
+		a.history = recordWatch(a.history, a.detail.Series, index, len(a.detail.VIDs))
+		saveHistory(append([]watched(nil), a.history...))
+	}
 	j := a.lib.ensure(key)
 	a.job = j
 	info := a.episode(index, start)
@@ -560,6 +595,11 @@ func (a *app) playAt(index int, start float64) {
 func (a *app) resumeAt(index int) float64 {
 	if w, ok := a.watchOf(a.detail.ID); ok && !w.Finished {
 		return w.resumeAt(index)
+	}
+	if a.page == "feed" {
+		if w, ok := a.feedWatchOf(a.detail.ID); ok && !w.Finished {
+			return w.resumeAt(index)
+		}
 	}
 	return 0
 }
@@ -612,8 +652,17 @@ func (a *app) retry(vid string) {
 }
 
 func (a *app) progress(vid string, pos, dur float64, ended bool) {
-	a.win.Update(func() {
-		if a.isCurrent(vid) && recordProgress(a.history, a.detail.ID, a.current, pos, dur, ended) {
+	a.runOnUI(func() {
+		if !a.isCurrent(vid) {
+			return
+		}
+		if a.page == "feed" {
+			if recordProgress(a.feedHistory, a.detail.ID, a.current, pos, dur, ended) {
+				saveFeedHistory(append([]watched(nil), a.feedHistory...))
+			}
+			return
+		}
+		if recordProgress(a.history, a.detail.ID, a.current, pos, dur, ended) {
 			saveHistory(append([]watched(nil), a.history...))
 		}
 	})
@@ -633,10 +682,30 @@ func (a *app) forget(c *ui.Context, id string) {
 	})
 }
 
+// forgetFeed removes a series from the separate vertical feed watch history.
+func (a *app) forgetFeed(c *ui.Context, id string) {
+	list, w, at := removeWatch(a.feedHistory, id)
+	if at < 0 {
+		return
+	}
+	a.feedHistory = list
+	saveFeedHistory(append([]watched(nil), a.feedHistory...))
+	c.ToastAction("已从刷剧记录中移除《"+w.Series.Title+"》", "撤销", func() {
+		a.feedHistory = restoreWatch(a.feedHistory, w, at)
+		saveFeedHistory(append([]watched(nil), a.feedHistory...))
+	})
+}
+
 // forgetAll empties the history.
 func (a *app) forgetAll() {
 	a.history = nil
 	saveHistory(nil)
+}
+
+// forgetAllFeed empties the separate feed history.
+func (a *app) forgetAllFeed() {
+	a.feedHistory = nil
+	saveFeedHistory(nil)
 }
 
 // hostFullScreen is whether the app, rather than the web view, puts the

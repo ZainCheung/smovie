@@ -566,7 +566,7 @@ func Recommend(ctx context.Context, seriesID string) ([]Series, error) {
 		out = append(out, Series{
 			ID:           it.ID,
 			Title:        strings.TrimSpace(it.Title),
-			Cover:        ohgSafeCoverURL(it.CoverURL),
+			Cover:        publicCoverURL("", it.CoverURL),
 			Intro:        strings.TrimSpace(it.Description),
 			Tags:         tags,
 			EpisodeCount: it.EpisodeCount,
@@ -731,7 +731,7 @@ func detailFromOpenhongguo(seriesID string, s *model.Series, eps []model.Episode
 	}
 	if s != nil {
 		d.Title = strings.TrimSpace(s.Title)
-		d.Cover = ohgSafeCoverURL(s.CoverURL)
+		d.Cover = publicCoverURL("", s.CoverURL)
 		d.Intro = strings.TrimSpace(s.Description)
 		if s.EpisodeCount > d.EpisodeCount {
 			d.EpisodeCount = s.EpisodeCount

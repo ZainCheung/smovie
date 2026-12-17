@@ -48,10 +48,19 @@ func (w watched) resumeAt(ep int) float64 {
 	return w.Position
 }
 
-func historyPath() string { return filepath.Join(configDir(), "history.json") }
+func historyPath() string     { return filepath.Join(configDir(), "history.json") }
+func feedHistoryPath() string { return filepath.Join(configDir(), "feed_history.json") }
 
 func loadHistory() []watched {
-	data, err := os.ReadFile(historyPath())
+	return loadWatchedFile(historyPath())
+}
+
+func loadFeedHistory() []watched {
+	return loadWatchedFile(feedHistoryPath())
+}
+
+func loadWatchedFile(p string) []watched {
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return nil
 	}
@@ -61,14 +70,17 @@ func loadHistory() []watched {
 }
 
 var (
-	historyMu  sync.Mutex
-	historyGen int // the last list given to saveHistory
+	historyMu      sync.Mutex
+	historyGen     int // the last list given to saveHistory
+	feedHistoryMu  sync.Mutex
+	feedHistoryGen int
 )
 
 // saveHistory writes the list on another goroutine; call on the main
 // thread with a copy the caller no longer changes. A list given after it
 // wins over it, whichever goroutine runs first.
 func saveHistory(list []watched) {
+	p := historyPath()
 	historyMu.Lock()
 	historyGen++
 	gen := historyGen
@@ -83,7 +95,32 @@ func saveHistory(list []watched) {
 		if gen != historyGen {
 			return
 		}
-		p := historyPath()
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		tmp := p + ".tmp"
+		if os.WriteFile(tmp, data, 0o644) == nil {
+			_ = os.Rename(tmp, p)
+		}
+	}()
+}
+
+// saveFeedHistory persists vertical feed viewing history separately so casual
+// swiping never pollutes the main watch history.
+func saveFeedHistory(list []watched) {
+	p := feedHistoryPath()
+	feedHistoryMu.Lock()
+	feedHistoryGen++
+	gen := feedHistoryGen
+	feedHistoryMu.Unlock()
+	go func() {
+		data, err := json.MarshalIndent(list, "", "  ")
+		if err != nil {
+			return
+		}
+		feedHistoryMu.Lock()
+		defer feedHistoryMu.Unlock()
+		if gen != feedHistoryGen {
+			return
+		}
 		_ = os.MkdirAll(filepath.Dir(p), 0o755)
 		tmp := p + ".tmp"
 		if os.WriteFile(tmp, data, 0o644) == nil {

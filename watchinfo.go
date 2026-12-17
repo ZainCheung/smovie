@@ -428,7 +428,7 @@ func (a *app) comments(c *ui.Context, s hongguo.Series) {
 		case err != nil:
 			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "评论加载失败："+err.Error()).FontSize(14).TextColor(colorMuted)
-				if linkButton(c, "retry-comments", "重试").Clicked() {
+				if ui.Button(c.Key("retry-comments"), "重试").Clicked() {
 					retry()
 				}
 			})

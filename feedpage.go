@@ -354,7 +354,7 @@ func (a *app) scheduleFeedPlay(s hongguo.Series, delay time.Duration) {
 				return
 			}
 			a.detail = d
-			startEp, _ := a.lastEpisode(s.ID)
+			startEp, _ := a.lastFeedEpisode(s.ID)
 			if startEp >= len(d.VIDs) {
 				startEp = 0
 			}
@@ -396,7 +396,7 @@ func (a *app) scheduleFeedPrefetchNext(seq int) {
 				if a.page != "feed" || seq != a.feedPlaySeq || err != nil || d == nil || len(d.VIDs) == 0 {
 					return
 				}
-				epIdx, _ := a.lastEpisode(nextSeries.ID)
+				epIdx, _ := a.lastFeedEpisode(nextSeries.ID)
 				if epIdx >= len(d.VIDs) {
 					epIdx = 0
 				}
@@ -438,6 +438,9 @@ func (a *app) feedOpenFull() {
 	a.backTo = "feed"
 	if a.series != nil && a.series.ID == s.ID && a.detail != nil && a.current >= 0 {
 		a.page = "watch"
+		// Promote to normal watch history now that the user explicitly chose to follow the full drama.
+		a.history = recordWatch(a.history, a.detail.Series, a.current, len(a.detail.VIDs))
+		saveHistory(append([]watched(nil), a.history...))
 		if a.player != nil {
 			a.player.Focus()
 		}

@@ -197,7 +197,7 @@ func bigButton(c *ui.Context, key string, ico *ui.SVG, label string, primary boo
 // at its ends while the pointer is over it.
 func (a *app) posterRow(c *ui.Context, key, title string, f *feed, more func()) {
 	ui.Column(c.Key("row-" + key)).Gap(6).Children(func() {
-		head := ui.Row(c).Padding(0, pagePad).AlignItems(ui.End).Gap(10)
+		head := ui.Row(c).Padding(0, pagePad).AlignItems(ui.Center).Gap(12)
 		head.Children(func() {
 			ui.Text(c, title).FontSize(20).FontWeight(700)
 			if more != nil && linkButton(c, "more", "查看全部").Clicked() {
@@ -374,31 +374,98 @@ func (a *app) posterCard(c *ui.Context, s hongguo.Series, width float32, note st
 }
 
 func (a *app) continueRow(c *ui.Context) {
-	var list []watched
+	var inList, allNormal, feedList []watched
 	for _, w := range a.history {
 		if !w.Finished {
-			list = append(list, w)
+			allNormal = append(allNormal, w)
+			if a.inMyList(w.Series.ID) {
+				inList = append(inList, w)
+			}
 		}
 	}
-	if len(list) == 0 {
+	for _, w := range a.feedHistory {
+		if !w.Finished {
+			feedList = append(feedList, w)
+		}
+	}
+	if len(allNormal) == 0 && len(feedList) == 0 {
 		return
 	}
-	list = firstN(list, 20)
+	if a.continueTab == "" {
+		a.continueTab = "mylist"
+	}
 	ui.Column(c.Key("row-continue")).Gap(6).Children(func() {
-		ui.Row(c).Padding(0, pagePad).AlignItems(ui.End).Gap(10).Children(func() {
+		ui.Row(c).Padding(0, pagePad).AlignItems(ui.Center).Gap(14).Wrap().Children(func() {
 			ui.Text(c, "继续观看").FontSize(20).FontWeight(700)
+			ui.Row(c.Key("continue-tabs")).Gap(4).AlignItems(ui.Center).Children(func() {
+				if chip(c, "ctab-mylist", "片单在追", a.continueTab == "mylist").Clicked() {
+					a.continueTab = "mylist"
+				}
+				if chip(c, "ctab-all", "全部观看", a.continueTab == "all").Clicked() {
+					a.continueTab = "all"
+				}
+				if len(feedList) > 0 || a.continueTab == "feed" {
+					if chip(c, "ctab-feed", "刷剧记录", a.continueTab == "feed").Clicked() {
+						a.continueTab = "feed"
+					}
+				}
+			})
 			if linkButton(c, "history", "管理观看记录").Clicked() {
+				if a.continueTab == "feed" {
+					a.historyTab = "feed"
+				} else {
+					a.historyTab = "normal"
+				}
 				a.go_("history")
 				a.scroll("history").Y = 0
 			}
 		})
-		ui.ScrollHorizontal(c).TrackScroll(a.scroll("row-continue")).Scrollbars(false).HandleInput(a.rowScroll(a.scroll("row-continue"))).Padding(12, pagePad, 34, pagePad).Gap(cardGap).
+
+		var list []watched
+		isFeedTab := false
+		switch a.continueTab {
+		case "all":
+			list = firstN(allNormal, 20)
+		case "feed":
+			list = firstN(feedList, 20)
+			isFeedTab = true
+		default:
+			list = firstN(inList, 20)
+		}
+
+		if len(list) == 0 {
+			ui.Row(c.Key("continue-empty")).Padding(14, pagePad, 22, pagePad).Gap(12).AlignItems(ui.Center).Children(func() {
+				msg := "片单中暂无在追剧集"
+				if isFeedTab {
+					msg = "暂无刷剧观看记录"
+				} else if a.continueTab == "all" {
+					msg = "暂无观看记录"
+				}
+				ui.Text(c, msg).FontSize(13).TextColor(colorMuted)
+				if a.continueTab == "mylist" && len(allNormal) > 0 {
+					if nativeActionButton(c, "switch-all-watch", nil, fmt.Sprintf("查看全部观看 (%d)", len(allNormal)), true).Clicked() {
+						a.continueTab = "all"
+					}
+				}
+			})
+			return
+		}
+
+		st := a.scroll("row-continue-" + a.continueTab)
+		ui.ScrollHorizontal(c.Key("strip-continue-"+a.continueTab)).TrackScroll(st).Scrollbars(false).HandleInput(a.rowScroll(st)).Padding(12, pagePad, 34, pagePad).Gap(cardGap).
 			Children(func() {
 				for _, w := range list {
 					id := w.Series.ID
+					removeFn := func() { a.forget(c, id) }
+					removeLabel := "从继续观看中移除"
+					if isFeedTab {
+						removeFn = func() { a.forgetFeed(c, id) }
+						removeLabel = "从刷剧记录中移除"
+					}
 					a.posterCard(c, w.Series, cardW, watchNote(w), &cardExtra{
-						progress: w.progress(),
-						remove:   func() { a.forget(c, id) },
+						progress:    w.progress(),
+						remove:      removeFn,
+						removeLabel: removeLabel,
 					})
 				}
 			})
@@ -411,7 +478,7 @@ func (a *app) myListRow(c *ui.Context) {
 		return
 	}
 	ui.Column(c.Key("row-mylist")).Gap(6).Children(func() {
-		ui.Row(c).Padding(0, pagePad).AlignItems(ui.End).Gap(10).Children(func() {
+		ui.Row(c).Padding(0, pagePad).AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Text(c, "我的片单").FontSize(20).FontWeight(700)
 			if linkButton(c, "mylist", "查看全部").Clicked() {
 				a.go_("mylist")
@@ -440,15 +507,48 @@ func watchNote(w watched) string {
 	return note
 }
 
-// linkButton is a small link in a row's heading.
+// linkButton renders a native-feeling secondary button with trailing chevron
+// for section header actions, replacing web-style cyan text links.
 func linkButton(c *ui.Context, key, label string) ui.Element {
-	link := ui.ButtonBase(c.Key(key)).Row().AlignItems(ui.Center).Gap(2).Label(label)
-	col := map[bool]ui.Color{true: colorWhite, false: rgba(84, 185, 197, 255)}[link.Hovered()]
-	link.Children(func() {
-		ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(col)
-		ui.Icon(c, iconChevronRight).Size(13, 13).TextColor(col)
+	return nativeActionButton(c, key, nil, label, true)
+}
+
+// nativeActionButton renders a crisp native-style secondary surface button
+// with optional leading icon and trailing chevron.
+func nativeActionButton(c *ui.Context, key string, ico *ui.SVG, label string, chevron bool) ui.Element {
+	padL, padR := float32(12), float32(12)
+	if ico != nil {
+		padL = 10
+	}
+	if chevron {
+		padR = 9
+	}
+	btn := ui.ButtonBase(c.Key(key)).Row().Height(29).AlignItems(ui.Center).Gap(5).
+		Padding(0, padR, 0, padL).Radius(8).Shrink(0).Label(label)
+	hover := btn.Hovered()
+	pressed := btn.Pressed()
+	switch {
+	case pressed:
+		btn.Background(rgba(255, 255, 255, 14)).Border(1, rgba(255, 255, 255, 28))
+	case hover:
+		btn.Background(rgba(255, 255, 255, 36)).Border(1, rgba(255, 255, 255, 62))
+	default:
+		btn.Background(rgba(255, 255, 255, 20)).Border(1, rgba(255, 255, 255, 36))
+	}
+	fg := rgba(232, 232, 236, 255)
+	if hover {
+		fg = colorWhite
+	}
+	btn.Children(func() {
+		if ico != nil {
+			ui.Icon(c, ico).Size(14, 14).TextColor(fg)
+		}
+		ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(fg).SingleLine()
+		if chevron {
+			ui.Icon(c, iconChevronRight).Size(13, 13).TextColor(withAlpha(fg, 190))
+		}
 	})
-	return link
+	return btn
 }
 
 // --- category and search ---

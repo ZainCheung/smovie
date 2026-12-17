@@ -135,6 +135,7 @@ func (a *app) view(c *ui.Context) {
 		}
 		a.navBar(c, navScroll)
 		a.detailsDialog(c)
+		a.reserveCalendarDialog(c)
 	})
 	a.syncSettings()
 	if a.pendingNotice != nil {

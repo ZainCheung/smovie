@@ -501,7 +501,7 @@ func parseAppSeriesVideoData(seriesID string, v appSeriesVideoData) (*Detail, er
 		Series: Series{
 			ID:           seriesID,
 			Title:        title,
-			Cover:        ohgSafeCoverURL(v.Cover),
+			Cover:        publicCoverURL("", v.Cover),
 			Intro:        strings.TrimSpace(v.Intro),
 			EpisodeCount: epCount,
 			EpisodeLabel: label,

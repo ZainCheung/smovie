@@ -192,35 +192,39 @@ func (a *app) myListPage(c *ui.Context) {
 	})
 }
 
-// reservationRow shows locally monitored upcoming dramas and newly released ones.
+// reservationRow shows locally monitored upcoming dramas sorted chronologically
+// by release time, with an update-calendar button opening the monthly view.
 func (a *app) reservationRow(c *ui.Context, cw float32) {
 	if len(a.reservations) == 0 {
 		return
 	}
-	var released, waiting []reservation
-	for _, r := range a.reservations {
+	ordered := orderReservationsByRelease(a.reservations)
+	releasedCnt, waitingCnt := 0, 0
+	for _, r := range ordered {
 		if r.Released {
-			released = append(released, r)
+			releasedCnt++
 		} else {
-			waiting = append(waiting, r)
+			waitingCnt++
 		}
 	}
-	ordered := append(released, waiting...)
 	ui.Column(c.Key("reservations")).Gap(10).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 			ui.Text(c, "我的预约").FontSize(18).FontWeight(700)
-			ui.Textf(c, "%d 部", len(ordered)).FontSize(12).TextColor(colorFaint)
-			if len(released) > 0 {
-				ui.Textf(c, "%d 部已上线", len(released)).FontSize(11).FontWeight(700).Padding(2, 8).Radius(10).
+			ui.Textf(c, "%d 部 · 按上线时间排序", len(ordered)).FontSize(12).TextColor(colorFaint)
+			if releasedCnt > 0 {
+				ui.Textf(c, "%d 部已上线", releasedCnt).FontSize(11).FontWeight(700).Padding(2, 8).Radius(10).
 					Background(colorRed).TextColor(colorWhite)
 			}
 			ui.Spacer(c)
-			if len(waiting) > 0 {
+			if nativeActionButton(c, "open-reserve-cal", iconCalendar, "更新日历", false).Clicked() {
+				a.openReserveCalendar()
+			}
+			if waitingCnt > 0 {
 				label := "检查上线"
 				if a.reserveChecking {
 					label = "检查中…"
 				}
-				btn := ui.Button(c.Key("check-reserves"), label).Disabled(a.reserveChecking)
+				btn := nativeActionButton(c, "check-reserves", iconRefresh, label, false).Disabled(a.reserveChecking)
 				if btn.Clicked() {
 					a.checkReservations(true)
 				}
@@ -230,14 +234,10 @@ func (a *app) reservationRow(c *ui.Context, cw float32) {
 				a.scroll("upcoming").Y = 0
 			}
 		})
-		now := reservationClock()
 		ui.Row(c).Wrap().GapX(14).GapY(22).Padding(8, 0).Children(func() {
 			for _, r := range ordered {
 				id := r.Series.ID
 				note := formatReleaseTime(r.PublishAt, r.ReleaseNote)
-				if cd := formatCountdown(r.PublishAt, now); cd != "" && !r.Released {
-					note = cd
-				}
 				if r.Released {
 					note = "已上线 · 点击立即观看"
 				}

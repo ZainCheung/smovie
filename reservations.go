@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -494,6 +497,68 @@ func formatCountdown(publishAt, now time.Time) string {
 		days := int(diff.Hours()/24 + 0.5)
 		return fmt.Sprintf("距上线约 %d 天", max(1, days))
 	}
+}
+
+var releaseNoteDatePattern = regexp.MustCompile(`(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日`)
+
+// effectiveReleaseTime returns the best known launch time for sorting and
+// calendar placement: PublishAt first, then parsed date from ReleaseNote, then
+// ReleasedAt for already-released items.
+func (r reservation) effectiveReleaseTime() (time.Time, bool) {
+	if !r.PublishAt.IsZero() {
+		return r.PublishAt.Local(), true
+	}
+	if m := releaseNoteDatePattern.FindStringSubmatch(r.ReleaseNote); len(m) == 4 {
+		ref := r.Added
+		if ref.IsZero() {
+			ref = reservationClock()
+		}
+		ref = ref.Local()
+		year := ref.Year()
+		if m[1] != "" {
+			if y, err := strconv.Atoi(m[1]); err == nil && y >= 2020 {
+				year = y
+			}
+		}
+		month, err1 := strconv.Atoi(m[2])
+		day, err2 := strconv.Atoi(m[3])
+		if err1 == nil && err2 == nil && month >= 1 && month <= 12 && day >= 1 && day <= 31 {
+			t := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.Local)
+			// Handle year rollover (e.g. reserved in Dec for Jan release).
+			if m[1] == "" && t.AddDate(0, 0, 30).Before(ref) {
+				t = t.AddDate(1, 0, 0)
+			}
+			return t, true
+		}
+	}
+	if r.Released && !r.ReleasedAt.IsZero() {
+		return r.ReleasedAt.Local(), true
+	}
+	return time.Time{}, false
+}
+
+// orderReservationsByRelease sorts reservations chronologically by release time
+// (earliest first). Items without a known release date appear after dated ones.
+func orderReservationsByRelease(list []reservation) []reservation {
+	out := append([]reservation(nil), list...)
+	sort.SliceStable(out, func(i, j int) bool {
+		ti, oki := out[i].effectiveReleaseTime()
+		tj, okj := out[j].effectiveReleaseTime()
+		if oki != okj {
+			return oki
+		}
+		if oki && okj && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		if out[i].Released != out[j].Released {
+			return out[i].Released
+		}
+		if !out[i].Added.Equal(out[j].Added) {
+			return out[i].Added.Before(out[j].Added)
+		}
+		return out[i].Series.ID < out[j].Series.ID
+	})
+	return out
 }
 
 // formatCalendarDay formats YYYYMMDD into a concise chip label like "明天 12/19".

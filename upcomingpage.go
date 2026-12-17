@@ -598,7 +598,7 @@ func (a *app) upcomingHomeRow(c *ui.Context) {
 		return
 	}
 	ui.Column(c.Key("row-upcoming")).Gap(6).Children(func() {
-		ui.Row(c).Padding(0, pagePad).AlignItems(ui.End).Gap(10).Children(func() {
+		ui.Row(c).Padding(0, pagePad).AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Text(c, "即将上线 · 热门预约").FontSize(20).FontWeight(700)
 			if linkButton(c, "upcoming-more", "上新日历与预约榜").Clicked() {
 				a.go_("upcoming")
