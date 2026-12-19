@@ -240,6 +240,7 @@ func (a *app) loadSubscribeRank(content string, more bool) {
 			}
 			f.cursor = p.Cursor
 			f.hasMore = p.HasMore && p.Cursor != ""
+			a.syncReservationsFromSubscribeRank(p.Items)
 		})
 	}()
 }
@@ -551,8 +552,12 @@ func (a *app) subscribeRankEntry(c *ui.Context, rank int, it hongguo.SubscribeRa
 	row := ui.Row(c.Key("subrank-" + it.ID)).Width(width).Padding(12).Radius(12).Gap(14).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 	hover := row.Hovered()
 	row.Background(rgba(255, 255, 255, 10+12*b2f(hover)))
+	heat := it.ReserveHeat
+	if heat == "" {
+		heat = it.Expect
+	}
 	if row.Clicked() {
-		a.showUpcomingDetails(it.Series, time.Time{}, "", it.Expect)
+		a.showUpcomingDetails(it.Series, time.Time{}, it.ReleaseNote, heat)
 	}
 	row.Children(func() {
 		medal := map[int]ui.Color{1: rgba(255, 196, 0, 255), 2: rgba(200, 205, 215, 255), 3: rgba(222, 141, 82, 255)}
@@ -577,8 +582,10 @@ func (a *app) subscribeRankEntry(c *ui.Context, rank int, it hongguo.SubscribeRa
 			if it.Expect != "" {
 				meta = append(meta, it.Expect)
 			}
-			if r, ok := a.reservationOf(it.ID); ok && !r.PublishAt.IsZero() {
+			if r, ok := a.reservationOf(it.ID); ok && (!r.PublishAt.IsZero() || r.ReleaseNote != "") {
 				meta = append(meta, formatReleaseTime(r.PublishAt, r.ReleaseNote))
+			} else if it.ReleaseNote != "" {
+				meta = append(meta, it.ReleaseNote)
 			} else {
 				meta = append(meta, "即将上线")
 			}
@@ -587,7 +594,7 @@ func (a *app) subscribeRankEntry(c *ui.Context, rank int, it hongguo.SubscribeRa
 				ui.Text(c, it.Intro).FontSize(13).TextColor(rgba(200, 200, 200, 255)).MaxLines(2).LineHeight(1.45)
 			}
 		})
-		a.reservePill(c, "sub-res-"+it.ID, it.Series, time.Time{}, "", it.Expect, false)
+		a.reservePill(c, "sub-res-"+it.ID, it.Series, time.Time{}, it.ReleaseNote, heat, false)
 	})
 }
 
@@ -624,13 +631,17 @@ func (a *app) upcomingHomeRow(c *ui.Context) {
 }
 
 func (a *app) upcomingPosterCard(c *ui.Context, it hongguo.SubscribeRankItem, width float32) {
-	reserved := a.isReserved(it.ID)
+	res, reserved := a.reservationOf(it.ID)
+	heat := it.ReserveHeat
+	if heat == "" {
+		heat = it.Expect
+	}
 	card := ui.Column(c.Key("upcard-" + it.ID)).Width(width).Shrink(0).Gap(8).Cursor(ui.CursorPointer).Label(it.Title)
 	hover := card.Hovered()
 	k := card.AnimateTo("hover", b2f(hover), ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut})
 	card.Scale(1+0.05*k, 1+0.05*k).Translate(0, -4*k)
 	if card.Clicked() {
-		a.showUpcomingDetails(it.Series, time.Time{}, "", it.Expect)
+		a.showUpcomingDetails(it.Series, time.Time{}, it.ReleaseNote, heat)
 	}
 	card.Children(func() {
 		ui.Box(c).Width(width).Height(width*4/3).Radius(6).Clip().Background(colorCard).
@@ -669,14 +680,20 @@ func (a *app) upcomingPosterCard(c *ui.Context, it hongguo.SubscribeRankItem, wi
 					ui.Text(c, map[bool]string{true: "已预约", false: "预约"}[reserved]).FontSize(11).FontWeight(700).TextColor(colorWhite).SingleLine()
 				})
 				if btn.Clicked() {
-					a.toggleReserve(c, it.Series, time.Time{}, "", it.Expect)
+					a.toggleReserve(c, it.Series, time.Time{}, it.ReleaseNote, heat)
 				}
 			}
 		})
 		ui.Column(c).Gap(3).Children(func() {
 			ui.Text(c, it.Title).FontSize(13).FontWeight(600).MaxLines(1).
 				TextColor(map[bool]ui.Color{true: colorWhite, false: rgba(229, 229, 229, 255)}[hover])
-			sub := it.Expect
+			sub := it.ReleaseNote
+			if reserved && (!res.PublishAt.IsZero() || res.ReleaseNote != "") {
+				sub = formatReleaseTime(res.PublishAt, res.ReleaseNote)
+			}
+			if sub == "" {
+				sub = it.Expect
+			}
 			if sub == "" {
 				sub = "即将上线"
 			}

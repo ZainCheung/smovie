@@ -16,9 +16,11 @@ import (
 // a drama's seasons under one album, as its 系列剧 tab shows.
 type Season struct {
 	Series
-	Index    int    // 1 for the first season
-	Heat     string // "9667万热度"
-	Upcoming bool   `json:",omitempty"` // true for an unreleased/reservable next season
+	Index       int    // 1 for the first season
+	Heat        string // "9667万热度"
+	Upcoming    bool   `json:",omitempty"` // true for an unreleased/reservable next season
+	ReleaseNote string `json:"releaseNote,omitempty"`
+	ReserveHeat string `json:"reserveHeat,omitempty"`
 }
 
 const detailAPI = appAPIBase + "/novel/player/multi_video_detail/preload/v1"
@@ -166,6 +168,13 @@ func foldTitle(s string) string {
 		}
 		return unicode.ToLower(r)
 	}, s)
+}
+
+// IsSeriesTitleMatch reports whether two drama titles refer to the exact same
+// title after ignoring whitespace, punctuation, and ASCII case.
+func IsSeriesTitleMatch(a, b string) bool {
+	fa, fb := foldTitle(a), foldTitle(b)
+	return fa != "" && fa == fb
 }
 
 // seasonNumeral writes n as titles do: in Chinese numerals (第十一季) unless

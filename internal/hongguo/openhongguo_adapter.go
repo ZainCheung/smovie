@@ -104,6 +104,31 @@ func resetOpenhongguoClient() {
 	ohgMu.Unlock()
 }
 
+type rawBodyObserverKey struct{}
+
+// withRawBodyObserver attaches a per-call callback that observes raw response
+// bodies returned by openhongguo's sdk.Transport without issuing extra requests.
+func withRawBodyObserver(ctx context.Context, fn func(rawURL string, body []byte)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, rawBodyObserverKey{}, fn)
+}
+
+type observingSDKTransport struct {
+	inner sdk.Transport
+}
+
+func (t *observingSDKTransport) Do(ctx context.Context, req *sdk.Request) (*sdk.Response, error) {
+	resp, err := t.inner.Do(ctx, req)
+	if err == nil && resp != nil && req != nil && len(resp.Body) > 0 {
+		if fn, ok := ctx.Value(rawBodyObserverKey{}).(func(string, []byte)); ok && fn != nil {
+			fn(req.URL, resp.Body)
+		}
+	}
+	return resp, nil
+}
+
 // directSDKTransport adapts smovie's directTransport httpClient to sdk.Transport,
 // keeping VPN bypass and enforcing anonymous-only header boundaries.
 type directSDKTransport struct {
@@ -192,6 +217,7 @@ func getOpenhongguoClient() (*sdk.Client, error) {
 	if transport == nil {
 		transport = &directSDKTransport{}
 	}
+	transport = &observingSDKTransport{inner: transport}
 	prof := activeProfile()
 	opts := sdk.Options{
 		Transport:     transport,
@@ -452,9 +478,25 @@ func seasonsViaOpenhongguo(ctx context.Context, seed Series, albumID string) ([]
 	if err != nil {
 		return nil, err
 	}
-	album, err := c.GetAlbum(ctx, albumID, sdk.AlbumOptions{})
+	var seasonMetaMu sync.Mutex
+	seasonMeta := map[string]rawUpcomingMeta{}
+	obsCtx := withRawBodyObserver(ctx, func(rawURL string, body []byte) {
+		if !strings.Contains(rawURL, "/reading/bookapi/plan/") {
+			return
+		}
+		parsed := parseSeasonPlanMeta(body)
+		if len(parsed) == 0 {
+			return
+		}
+		seasonMetaMu.Lock()
+		for id, m := range parsed {
+			seasonMeta[id] = m
+		}
+		seasonMetaMu.Unlock()
+	})
+	album, err := c.GetAlbum(obsCtx, albumID, sdk.AlbumOptions{})
 	if (err != nil || album == nil || len(album.Seasons) == 0) && seriesIDPattern.MatchString(seed.ID) {
-		if alt, altErr := c.Seasons(ctx, seed.ID); altErr == nil && alt != nil && len(alt.Seasons) > 0 {
+		if alt, altErr := c.Seasons(obsCtx, seed.ID); altErr == nil && alt != nil && len(alt.Seasons) > 0 {
 			album, err = alt, nil
 		}
 	}
@@ -464,6 +506,9 @@ func seasonsViaOpenhongguo(ctx context.Context, seed Series, albumID string) ([]
 		}
 		return nil, err
 	}
+	seasonMetaMu.Lock()
+	metaCopy := seasonMeta
+	seasonMetaMu.Unlock()
 	out := make([]Season, 0, len(album.Seasons))
 	seen := map[string]bool{}
 	for i, ms := range album.Seasons {
@@ -500,16 +545,20 @@ func seasonsViaOpenhongguo(ctx context.Context, seed Series, albumID string) ([]
 			}
 		}
 		upcoming := epCount <= 0 && epLabel == "" && ms.SeriesID != seed.ID
+		extra := metaCopy[ms.SeriesID]
 		out = append(out, Season{
 			Series: Series{
 				ID:           ms.SeriesID,
 				Title:        title,
 				Cover:        cover,
+				Intro:        extra.Intro,
 				EpisodeCount: epCount,
 				EpisodeLabel: epLabel,
 			},
-			Index:    idx,
-			Upcoming: upcoming,
+			Index:       idx,
+			Upcoming:    upcoming,
+			ReleaseNote: extra.ReleaseNote,
+			ReserveHeat: extra.ReserveHeat,
 		})
 	}
 	if len(out) == 0 {

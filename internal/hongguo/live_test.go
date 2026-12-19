@@ -258,3 +258,63 @@ func TestLiveContract(t *testing.T) {
 		summary.HotSearchCount = len(hot)
 	}
 }
+
+// go test -run TestLiveReservationProbe ./internal/hongguo -v  (with SMOVIE_LIVE=1)
+func TestLiveReservationProbe(t *testing.T) {
+	if os.Getenv("SMOVIE_LIVE") == "" {
+		t.Skip("set SMOVIE_LIVE=1 to hit the network")
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		SetOpenhongguoProfileFile(filepath.Join(home, "Library", "Application Support", "smovie", "openhongguo-device.json"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	rank, err := SubscribeRank(ctx, "comic_series_rank", "")
+	if err != nil {
+		t.Fatalf("SubscribeRank failed: %v", err)
+	}
+	withNote := 0
+	for _, it := range rank.Items {
+		if it.ReleaseNote != "" {
+			withNote++
+		}
+	}
+	t.Logf("SubscribeRank(comic_series_rank): %d items, %d with ReleaseNote (first=%+v)", len(rank.Items), withNote, rank.Items[0])
+	if withNote == 0 {
+		t.Fatal("expected SubscribeRank items to carry ReleaseNote")
+	}
+
+	// Verify replacement-ID release detection for retired placeholder ID.
+	p, err := ProbeReservation(ctx, "7712851906116193305", "万妖图录传第十六季")
+	if err != nil {
+		t.Fatalf("ProbeReservation 万妖图录传第十六季 failed: %v", err)
+	}
+	if p == nil || !p.Released || p.Detail == nil || len(p.Detail.VIDs) == 0 {
+		t.Fatalf("expected 万妖图录传第十六季 detected as released via replacement ID, got %+v", p)
+	}
+	t.Logf("万妖图录传第十六季: released=%v newID=%s episodes=%d", p.Released, p.Detail.ID, len(p.Detail.VIDs))
+
+	// Verify exact schedule enrichment for upcoming dramas.
+	for _, tc := range []struct {
+		id, title string
+	}{
+		{"7706900402037345305", "凡人百世书第十一季"},
+		{"7715823189766442046", "烛九阴第十一季"},
+		{"7718069843617909785", "聚宝仙盆之杂灵根才是真BOSS第十九季"},
+		{"7716813320824572952", "符仙人：符道之祖第二十季"},
+		{"7720663010221493272", "万妖图录传第十七季"},
+		{"7715738575093894206", "废土黑作坊：从造一级弹开始第四季"},
+		{"7714693443720580121", "灵葫仙缘：凡夫问道第三季"},
+		{"7712746812037155865", "全球终考第四季"},
+	} {
+		pr, err := ProbeReservation(ctx, tc.id, tc.title)
+		if err != nil {
+			t.Fatalf("ProbeReservation %s failed: %v", tc.title, err)
+		}
+		if pr == nil || (pr.PublishAt.IsZero() && pr.ReleaseNote == "") {
+			t.Fatalf("expected schedule for %s, got %+v", tc.title, pr)
+		}
+		t.Logf("%s: publishAt=%s note=%q heat=%q", tc.title, pr.PublishAt.Local().Format("2006-01-02 15:04"), pr.ReleaseNote, pr.ReserveHeat)
+	}
+}

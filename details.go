@@ -64,24 +64,78 @@ func (a *app) openDetails(s hongguo.Series, upcoming bool, publishAt time.Time, 
 			if errors.Is(err, hongguo.ErrNotReleased) {
 				a.detailsUpcoming = true
 				a.detailsErr = ""
+				if a.detailsPublishAt.IsZero() {
+					a.probeDetailsUpcoming(seq, s)
+				}
 				return
 			}
-			if !a.detailsUpcoming {
-				a.detailsErr = err.Error()
+			if a.detailsUpcoming {
+				a.probeDetailsUpcoming(seq, s)
+				return
 			}
+			a.detailsErr = err.Error()
 			return
 		}
 		a.details = d
 		a.detailsUpcoming = false
 		// If this drama was reserved locally, flip it to released immediately.
 		if idx := a.reservationIndex(s.ID); idx >= 0 && !a.reservations[idx].Released {
-			a.reservations[idx].Released = true
-			a.reservations[idx].ReleasedAt = reservationClock()
-			a.reservations[idx].Seen = true
-			a.reservations[idx].Series = d.Series
+			a.applyReservationRelease(idx, d, reservationClock(), true, false)
 			a.saveReservations()
 		}
 	})
+}
+
+// probeDetailsUpcoming checks whether an upcoming drama opened in the details
+// dialog has launched under a replacement series ID or has schedule metadata
+// available in search results.
+func (a *app) probeDetailsUpcoming(seq int, s hongguo.Series) {
+	probeFn := probeReservation
+	if probeFn == nil || strings.TrimSpace(s.Title) == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		p, err := probeFn(ctx, s.ID, s.Title)
+		if err != nil || p == nil {
+			return
+		}
+		now := reservationClock()
+		a.runOnUI(func() {
+			if seq != a.detailsSeq {
+				return
+			}
+			if p.Released && p.Detail != nil && len(p.Detail.VIDs) > 0 {
+				a.details = p.Detail
+				a.detailsOf = p.Detail.Series
+				a.detailsUpcoming = false
+				a.detailsErr = ""
+				if idx := a.reservationIndex(s.ID); idx >= 0 && !a.reservations[idx].Released {
+					a.applyReservationRelease(idx, p.Detail, now, true, false)
+					a.saveReservations()
+				}
+				return
+			}
+			if !p.PublishAt.IsZero() {
+				a.detailsPublishAt = p.PublishAt
+			}
+			if p.ReleaseNote != "" {
+				a.detailsReleaseNote = p.ReleaseNote
+			}
+			if p.ReserveHeat != "" {
+				a.detailsReserveHeat = p.ReserveHeat
+			}
+			if p.Intro != "" && a.detailsOf.Intro == "" {
+				a.detailsOf.Intro = p.Intro
+			}
+			if idx := a.reservationIndex(s.ID); idx >= 0 && !a.reservations[idx].Released {
+				if a.applyReservationProbeMeta(idx, p) {
+					a.saveReservations()
+				}
+			}
+		})
+	}()
 }
 
 func (a *app) isDetailsUpcoming() bool {

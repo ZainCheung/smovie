@@ -527,6 +527,137 @@ func TestReservationsSortedByReleaseAndCalendarView(t *testing.T) {
 	}
 }
 
+func TestReservationCheckReplacementIDAndScheduleEnrichment(t *testing.T) {
+	oldCheck := checkSeriesRelease
+	oldProbe := probeReservation
+	oldNotify := sendDesktopNotification
+	oldClock := reservationClock
+	t.Cleanup(func() {
+		checkSeriesRelease = oldCheck
+		probeReservation = oldProbe
+		sendDesktopNotification = oldNotify
+		reservationClock = oldClock
+	})
+
+	now := time.Date(2026, 12, 19, 18, 0, 0, 0, time.Local)
+	reservationClock = func() time.Time { return now }
+
+	a := newTestUIApp(t)
+	t.Cleanup(func() {
+		reserveWG.Wait()
+		time.Sleep(30 * time.Millisecond)
+	})
+
+	const (
+		oldWanYaoID = "7712851906116193305"
+		newWanYaoID = "7719756167643155480"
+		fuXianRenID = "7716813320824572952"
+	)
+	a.reservations = []reservation{
+		{
+			Series:      hongguo.Series{ID: oldWanYaoID, Title: "万妖图录传第十六季"},
+			PublishAt:   time.Date(2026, 12, 19, 0, 10, 0, 0, time.Local),
+			ReleaseNote: "预计12月19日上线",
+			Added:       now.Add(-40 * time.Hour),
+		},
+		{
+			Series: hongguo.Series{ID: fuXianRenID, Title: "符仙人：符道之祖第二十季"},
+			Added:  now.Add(-39 * time.Hour),
+		},
+	}
+	// Simulate user currently viewing the retired placeholder ID in details dialog.
+	a.detailsOpen = true
+	a.detailsOf = a.reservations[0].Series
+	a.detailsUpcoming = true
+
+	var mu sync.Mutex
+	var gotNotifID string
+	sendDesktopNotification = func(id, title, body string) {
+		mu.Lock()
+		gotNotifID = id
+		mu.Unlock()
+	}
+
+	checkSeriesRelease = func(ctx context.Context, seriesID string) (*hongguo.Detail, bool, error) {
+		if seriesID == oldWanYaoID {
+			return nil, false, context.DeadlineExceeded // simulates retired ID failure (e.g. code 101001)
+		}
+		return nil, false, nil
+	}
+	dec29 := time.Date(2026, 12, 29, 0, 0, 0, 0, time.Local)
+	probeReservation = func(ctx context.Context, seriesID, title string) (*hongguo.ReservationProbe, error) {
+		switch seriesID {
+		case oldWanYaoID:
+			return &hongguo.ReservationProbe{
+				Released: true,
+				Detail: &hongguo.Detail{
+					Series: hongguo.Series{
+						ID:           newWanYaoID,
+						Title:        "万妖图录传第十六季",
+						EpisodeCount: 210,
+						EpisodeLabel: "全210集",
+					},
+					VIDs: []string{"7719756167643155481", "7719756167643155482"},
+				},
+			}, nil
+		case fuXianRenID:
+			return &hongguo.ReservationProbe{
+				PublishAt:   dec29,
+				ReleaseNote: "预计12月29日上线",
+				ReserveHeat: "42万人预约",
+				Intro:       "张灵修飞升仙界",
+			}, nil
+		}
+		return &hongguo.ReservationProbe{}, nil
+	}
+
+	a.checkReservations(true)
+	waitUntil(t, a, func() bool { return !a.reserveChecking })
+
+	// 1. Retired placeholder ID must migrate to new live ID and flip released.
+	idxNew := a.reservationIndex(newWanYaoID)
+	if idxNew < 0 || !a.reservations[idxNew].Released || a.reservations[idxNew].Series.EpisodeCount != 210 {
+		t.Fatalf("expected 万妖图录传第十六季 migrated to %s and released, got %+v", newWanYaoID, a.reservations)
+	}
+	if a.reservationIndex(oldWanYaoID) >= 0 {
+		t.Fatalf("old retired placeholder ID %s should be replaced", oldWanYaoID)
+	}
+	if a.detailsUpcoming || a.details == nil || a.details.ID != newWanYaoID {
+		t.Fatalf("expected open details dialog refreshed to live series %s, upcoming=%v details=%+v", newWanYaoID, a.detailsUpcoming, a.details)
+	}
+	mu.Lock()
+	nid := gotNotifID
+	mu.Unlock()
+	if nid != reserveNotifyPrefix+newWanYaoID {
+		t.Fatalf("expected notification routed to new ID %s, got %q", newWanYaoID, nid)
+	}
+
+	// 2. Undated reservation must be enriched with schedule and render date without "00:00".
+	idxFu := a.reservationIndex(fuXianRenID)
+	if idxFu < 0 || a.reservations[idxFu].PublishAt.IsZero() || a.reservations[idxFu].ReleaseNote != "预计12月29日上线" {
+		t.Fatalf("expected 符仙人 schedule enriched, got %+v", a.reservations)
+	}
+	if got := formatReleaseTime(dec29, "预计12月29日上线"); got != "12月29日上线" {
+		t.Fatalf("expected midnight-only date formatted as 12月29日上线, got %q", got)
+	}
+	if got := formatReleaseTime(time.Date(2026, 12, 20, 0, 7, 0, 0, time.Local), ""); got != "明天 00:07 上线" {
+		t.Fatalf("expected timed date to retain clock, got %q", got)
+	}
+
+	// 3. Calendar sync also handles replacement ID by exact title match when Online=true.
+	a.reservations = append(a.reservations, reservation{
+		Series: hongguo.Series{ID: "7700000000000000001", Title: "烛九阴第十一季"},
+		Added:  now,
+	})
+	a.syncReservationsFromCalendar([]hongguo.NewReleaseItem{{
+		Series: hongguo.Series{ID: "7799999999999999999", Title: "烛九阴第十一季", EpisodeCount: 80, EpisodeLabel: "全80集"},
+		Online: true,
+	}})
+	if i := a.reservationIndex("7799999999999999999"); i < 0 || !a.reservations[i].Released {
+		t.Fatalf("expected calendar sync to migrate replacement ID by title, got %+v", a.reservations)
+	}
+}
+
 func waitUntil(t *testing.T, a *app, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

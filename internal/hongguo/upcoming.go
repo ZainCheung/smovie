@@ -2,9 +2,12 @@ package hongguo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/beilunyang/openhongguo/sdk"
@@ -47,8 +50,10 @@ var SubscribeBoards = []SubscribeBoard{
 // SubscribeRankItem is one ranked upcoming drama from the reservation chart.
 type SubscribeRankItem struct {
 	Series
-	Position int    `json:"position"`
-	Expect   string `json:"expect,omitempty"` // e.g. "2665万期待"
+	Position    int    `json:"position"`
+	Expect      string `json:"expect,omitempty"`      // e.g. "2665万期待"
+	ReleaseNote string `json:"releaseNote,omitempty"` // e.g. "预计12月26日上线"
+	ReserveHeat string `json:"reserveHeat,omitempty"` // e.g. "231.7万人预约"
 }
 
 // SubscribeRankPage is one page of an official reservation chart.
@@ -138,13 +143,32 @@ func SubscribeRank(ctx context.Context, content, cursor string) (*SubscribeRankP
 		// Cursor carries the board selection in openhongguo.
 		q.Content, q.Board = "", ""
 	}
-	res, err := c.ShortRank(ctx, q)
+	var rankMetaMu sync.Mutex
+	rankMeta := map[string]rawUpcomingMeta{}
+	obsCtx := withRawBodyObserver(ctx, func(rawURL string, body []byte) {
+		if !strings.Contains(rawURL, "cell/change") {
+			return
+		}
+		parsed := parseShortRankMeta(body)
+		if len(parsed) == 0 {
+			return
+		}
+		rankMetaMu.Lock()
+		for id, m := range parsed {
+			rankMeta[id] = m
+		}
+		rankMetaMu.Unlock()
+	})
+	res, err := c.ShortRank(obsCtx, q)
 	if err != nil {
 		return nil, fmt.Errorf("预约榜加载失败：%w", err)
 	}
 	if res == nil {
 		return nil, errors.New("预约榜暂不可用")
 	}
+	rankMetaMu.Lock()
+	metaCopy := rankMeta
+	rankMetaMu.Unlock()
 	out := &SubscribeRankPage{
 		Content: board.Content,
 		Board:   board.Board,
@@ -168,18 +192,25 @@ func SubscribeRank(ctx context.Context, content, cursor string) (*SubscribeRankP
 			label = fmt.Sprintf("全%d集", it.EpisodeCount)
 		}
 		expect := strings.TrimSpace(it.Score)
+		extra := metaCopy[id]
+		intro := strings.TrimSpace(it.Intro)
+		if intro == "" {
+			intro = extra.Intro
+		}
 		out.Items = append(out.Items, SubscribeRankItem{
 			Series: Series{
 				ID:           id,
 				Title:        title,
 				Cover:        publicCoverURL("", it.CoverURL),
-				Intro:        strings.TrimSpace(it.Intro),
+				Intro:        intro,
 				EpisodeCount: it.EpisodeCount,
 				EpisodeLabel: label,
 				Heat:         expect,
 			},
-			Position: pos,
-			Expect:   expect,
+			Position:    pos,
+			Expect:      expect,
+			ReleaseNote: extra.ReleaseNote,
+			ReserveHeat: extra.ReserveHeat,
 		})
 	}
 	return out, nil
@@ -197,6 +228,336 @@ func CheckSeriesRelease(ctx context.Context, seriesID string) (*Detail, bool, er
 		return nil, false, nil
 	}
 	return nil, false, err
+}
+
+// ReservationProbe carries schedule metadata and replacement-ID release
+// detection discovered for a reserved drama via Hongguo's search API.
+type ReservationProbe struct {
+	Released    bool
+	Detail      *Detail
+	PublishAt   time.Time
+	ReleaseNote string
+	ReserveHeat string
+	Intro       string
+}
+
+// ProbeReservation searches Hongguo for a reserved drama by title to:
+//  1. detect launches where Hongguo retired the placeholder reservation ID
+//     (code 101001) and published the live episodes under a brand-new series ID;
+//  2. enrich missing schedule metadata (exact schedule_publish_time, release
+//     note such as "预计12月26日上线", reservation count, and intro) from the
+//     search response's subscribe_items payload.
+func ProbeReservation(ctx context.Context, seriesID, title string) (*ReservationProbe, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil, nil
+	}
+	c, err := getOpenhongguoClient()
+	if err != nil {
+		return nil, err
+	}
+	var rawBodiesMu sync.Mutex
+	var rawBodies [][]byte
+	obsCtx := withRawBodyObserver(ctx, func(rawURL string, body []byte) {
+		if !strings.Contains(rawURL, "search") {
+			return
+		}
+		rawBodiesMu.Lock()
+		rawBodies = append(rawBodies, append([]byte(nil), body...))
+		rawBodiesMu.Unlock()
+	})
+	res, err := c.Search(obsCtx, title, sdk.SearchOptions{PageSize: 10})
+	if err != nil && !errors.Is(err, sdk.ErrAnonymousLimited) {
+		return nil, err
+	}
+
+	// 1. Check whether an exact-title playable series has launched under a new ID.
+	if res != nil {
+		tried := map[string]bool{}
+		for _, it := range res.Items {
+			candID := strings.TrimSpace(it.ID)
+			if !seriesIDPattern.MatchString(candID) || tried[candID] || it.EpisodeCount <= 0 {
+				continue
+			}
+			if !IsSeriesTitleMatch(it.Title, title) {
+				continue
+			}
+			tried[candID] = true
+			if d, epErr := Episodes(ctx, candID); epErr == nil && d != nil && len(d.VIDs) > 0 {
+				return &ReservationProbe{
+					Released: true,
+					Detail:   d,
+				}, nil
+			}
+		}
+	}
+
+	// 2. Extract exact schedule metadata from search subscribe_items.
+	rawBodiesMu.Lock()
+	bodies := rawBodies
+	rawBodiesMu.Unlock()
+	for _, body := range bodies {
+		if meta, ok := parseSearchSubscribeMeta(body, seriesID, title); ok {
+			return &ReservationProbe{
+				PublishAt:   meta.PublishAt,
+				ReleaseNote: meta.ReleaseNote,
+				ReserveHeat: meta.ReserveHeat,
+				Intro:       meta.Intro,
+			}, nil
+		}
+	}
+	return &ReservationProbe{}, nil
+}
+
+type rawUpcomingMeta struct {
+	PublishAt   time.Time
+	ReleaseNote string
+	ReserveHeat string
+	Intro       string
+}
+
+type rawTextContent struct {
+	Content string `json:"content"`
+}
+
+func extractNoteAndHeat(items []rawTextContent) (note, heat string) {
+	for _, it := range items {
+		t := strings.TrimSpace(it.Content)
+		if t == "" {
+			continue
+		}
+		if note == "" && strings.Contains(t, "上线") {
+			note = t
+		} else if heat == "" && strings.Contains(t, "预约") {
+			heat = t
+		}
+	}
+	return note, heat
+}
+
+func parseUnixTimestamp(v flexString) time.Time {
+	s := strings.TrimSpace(string(v))
+	if s == "" || s == "0" {
+		return time.Time{}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(n, 0).UTC()
+}
+
+func parseSeasonPlanMeta(raw []byte) map[string]rawUpcomingMeta {
+	var env struct {
+		Data []struct {
+			ShowType int `json:"show_type"`
+			Rows     []struct {
+				SeriesID            flexString       `json:"series_id"`
+				VideoDesc           string           `json:"video_desc"`
+				SubTitleList        []rawTextContent `json:"sub_title_list"`
+				SecondaryInfoList   []rawTextContent `json:"secondary_info_list"`
+				RecommendReasonList string           `json:"recommend_reason_list"`
+				SubscribeItem       *struct {
+					ItemID       flexString       `json:"item_id"`
+					SubInfo      string           `json:"sub_info"`
+					ItemDesc     string           `json:"item_desc"`
+					SubTitleList []rawTextContent `json:"sub_title_list"`
+					Schedule     flexString       `json:"schedule_publish_time"`
+					Expected     flexString       `json:"expected_publish_time"`
+				} `json:"subscribe_item"`
+			} `json:"video_data"`
+		} `json:"data"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil {
+		return nil
+	}
+	out := map[string]rawUpcomingMeta{}
+	for _, cell := range env.Data {
+		if cell.ShowType != 547 {
+			continue
+		}
+		for _, r := range cell.Rows {
+			id := strings.TrimSpace(string(r.SeriesID))
+			if id == "" {
+				continue
+			}
+			var m rawUpcomingMeta
+			m.Intro = strings.TrimSpace(r.VideoDesc)
+			m.ReleaseNote, m.ReserveHeat = extractNoteAndHeat(r.SubTitleList)
+			if r.SubscribeItem != nil {
+				if m.PublishAt.IsZero() {
+					m.PublishAt = parseUnixTimestamp(r.SubscribeItem.Schedule)
+				}
+				if m.PublishAt.IsZero() {
+					m.PublishAt = parseUnixTimestamp(r.SubscribeItem.Expected)
+				}
+				if m.ReleaseNote == "" {
+					m.ReleaseNote = strings.TrimSpace(r.SubscribeItem.SubInfo)
+				}
+				sn, sh := extractNoteAndHeat(r.SubscribeItem.SubTitleList)
+				if m.ReleaseNote == "" {
+					m.ReleaseNote = sn
+				}
+				if m.ReserveHeat == "" {
+					m.ReserveHeat = sh
+				}
+				if m.Intro == "" {
+					m.Intro = strings.TrimSpace(r.SubscribeItem.ItemDesc)
+				}
+			}
+			if (m.ReleaseNote == "" || m.ReserveHeat == "") && strings.TrimSpace(r.RecommendReasonList) != "" {
+				var rr struct {
+					SubTitleList      []rawTextContent `json:"sub_title_list"`
+					SecondaryInfoList []rawTextContent `json:"secondary_info_list"`
+				}
+				if json.Unmarshal([]byte(r.RecommendReasonList), &rr) == nil {
+					rn, rh := extractNoteAndHeat(rr.SubTitleList)
+					if m.ReleaseNote == "" {
+						m.ReleaseNote = rn
+					}
+					if m.ReserveHeat == "" {
+						m.ReserveHeat = rh
+					}
+					sn, sh := extractNoteAndHeat(rr.SecondaryInfoList)
+					if m.ReleaseNote == "" {
+						m.ReleaseNote = sn
+					}
+					if m.ReserveHeat == "" {
+						m.ReserveHeat = sh
+					}
+				}
+			}
+			if m.ReleaseNote == "" || m.ReserveHeat == "" {
+				sn, sh := extractNoteAndHeat(r.SecondaryInfoList)
+				if m.ReleaseNote == "" {
+					m.ReleaseNote = sn
+				}
+				if m.ReserveHeat == "" {
+					m.ReserveHeat = sh
+				}
+			}
+			if !m.PublishAt.IsZero() || m.ReleaseNote != "" || m.ReserveHeat != "" || m.Intro != "" {
+				out[id] = m
+			}
+		}
+	}
+	return out
+}
+
+func parseShortRankMeta(raw []byte) map[string]rawUpcomingMeta {
+	var env struct {
+		Data struct {
+			CellView struct {
+				CellData []struct {
+					VideoData []struct {
+						SeriesID          flexString       `json:"series_id"`
+						VideoDesc         string           `json:"video_desc"`
+						SecondaryInfoList []rawTextContent `json:"secondary_info_list"`
+						SubTitleList      []rawTextContent `json:"sub_title_list"`
+					} `json:"video_data"`
+				} `json:"cell_data"`
+			} `json:"cell_view"`
+		} `json:"data"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil {
+		return nil
+	}
+	out := map[string]rawUpcomingMeta{}
+	for _, cell := range env.Data.CellView.CellData {
+		for _, v := range cell.VideoData {
+			id := strings.TrimSpace(string(v.SeriesID))
+			if id == "" {
+				continue
+			}
+			note, heat := extractNoteAndHeat(v.SecondaryInfoList)
+			if note == "" || heat == "" {
+				sn, sh := extractNoteAndHeat(v.SubTitleList)
+				if note == "" {
+					note = sn
+				}
+				if heat == "" {
+					heat = sh
+				}
+			}
+			intro := strings.TrimSpace(v.VideoDesc)
+			if note != "" || heat != "" || intro != "" {
+				out[id] = rawUpcomingMeta{
+					ReleaseNote: note,
+					ReserveHeat: heat,
+					Intro:       intro,
+				}
+			}
+		}
+	}
+	return out
+}
+
+func parseSearchSubscribeMeta(raw []byte, seriesID, title string) (rawUpcomingMeta, bool) {
+	var env struct {
+		SearchTabs []struct {
+			Data []struct {
+				SubscribeItems []struct {
+					ItemID       flexString       `json:"item_id"`
+					ItemIDStr    flexString       `json:"item_id_str"`
+					Name         string           `json:"name"`
+					SubInfo      string           `json:"sub_info"`
+					ItemDesc     string           `json:"item_desc"`
+					SubTitleList []rawTextContent `json:"sub_title_list"`
+					Schedule     flexString       `json:"schedule_publish_time"`
+					Expected     flexString       `json:"expected_publish_time"`
+				} `json:"subscribe_items"`
+			} `json:"data"`
+		} `json:"search_tabs"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil {
+		return rawUpcomingMeta{}, false
+	}
+	var fallback rawUpcomingMeta
+	hasFallback := false
+	for _, tab := range env.SearchTabs {
+		for _, cell := range tab.Data {
+			for _, it := range cell.SubscribeItems {
+				id := strings.TrimSpace(string(it.ItemIDStr))
+				if id == "" {
+					id = strings.TrimSpace(string(it.ItemID))
+				}
+				idMatch := seriesID != "" && id == seriesID
+				titleMatch := title != "" && IsSeriesTitleMatch(it.Name, title)
+				if !idMatch && !titleMatch {
+					continue
+				}
+				pubAt := parseUnixTimestamp(it.Schedule)
+				if pubAt.IsZero() {
+					pubAt = parseUnixTimestamp(it.Expected)
+				}
+				note := strings.TrimSpace(it.SubInfo)
+				sn, heat := extractNoteAndHeat(it.SubTitleList)
+				if note == "" {
+					note = sn
+				}
+				meta := rawUpcomingMeta{
+					PublishAt:   pubAt,
+					ReleaseNote: note,
+					ReserveHeat: heat,
+					Intro:       strings.TrimSpace(it.ItemDesc),
+				}
+				if idMatch {
+					return meta, true
+				}
+				if !hasFallback {
+					fallback = meta
+					hasFallback = true
+				}
+			}
+		}
+	}
+	return fallback, hasFallback
 }
 
 // FeedChannel is one of Hongguo's continuous discovery streams for the

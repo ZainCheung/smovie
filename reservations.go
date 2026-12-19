@@ -45,6 +45,7 @@ type toastNotice struct {
 // Replaceable hooks for tests.
 var (
 	checkSeriesRelease      = hongguo.CheckSeriesRelease
+	probeReservation        = hongguo.ProbeReservation
 	fetchNewReleases        = hongguo.NewReleases
 	fetchSubscribeRank      = hongguo.SubscribeRank
 	fetchDiscoverFeed       = hongguo.Discover
@@ -179,6 +180,45 @@ func (a *app) toggleReserve(c *ui.Context, s hongguo.Series, publishAt time.Time
 	if c != nil {
 		c.Toast("已预约《" + s.Title + "》，上线后将自动提醒")
 	}
+	if r.PublishAt.IsZero() {
+		a.enrichReservationAsync(s.ID, s.Title)
+	}
+}
+
+// enrichReservationAsync opportunistically queries Hongguo's search payload for
+// a newly reserved drama that lacked an exact schedule_publish_time (e.g.
+// reserved from the Seasons panel or Subscribe Rank).
+func (a *app) enrichReservationAsync(seriesID, title string) {
+	probeFn := probeReservation
+	if probeFn == nil || strings.TrimSpace(title) == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		p, err := probeFn(ctx, seriesID, title)
+		if err != nil || p == nil {
+			return
+		}
+		checkedAt := reservationClock()
+		a.runOnUI(func() {
+			idx := a.reservationIndex(seriesID)
+			if idx < 0 || a.reservations[idx].Released {
+				return
+			}
+			changed := false
+			if p.Released && p.Detail != nil && len(p.Detail.VIDs) > 0 {
+				a.reservations[idx].LastChecked = checkedAt
+				a.applyReservationRelease(idx, p.Detail, checkedAt, false, true)
+				changed = true
+			} else if a.applyReservationProbeMeta(idx, p) {
+				changed = true
+			}
+			if changed {
+				a.saveReservations()
+			}
+		})
+	}()
 }
 
 func (a *app) removeReservation(c *ui.Context, id string) {
@@ -248,6 +288,9 @@ func (r reservation) shouldCheck(now time.Time) bool {
 	if r.LastChecked.IsZero() {
 		return true
 	}
+	if !r.PublishAt.IsZero() && !now.Before(r.PublishAt) && r.LastChecked.Before(r.PublishAt) {
+		return true
+	}
 	interval := reserveCheckNormal
 	if !r.PublishAt.IsZero() {
 		if !now.Before(r.PublishAt.Add(-reserveImminentLead)) && !now.After(r.PublishAt.Add(reserveImminentTrail)) {
@@ -267,12 +310,12 @@ func (a *app) startReservationMonitor() {
 		timer := time.NewTimer(6 * time.Second)
 		defer timer.Stop()
 		<-timer.C
-		a.runOnUI(func() { a.checkReservations(false) })
+		a.runOnUI(func() { a.checkReservationsMode(false, true) })
 
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for range ticker.C {
-			a.runOnUI(func() { a.checkReservations(false) })
+			a.runOnUI(func() { a.checkReservationsMode(false, false) })
 		}
 	}()
 }
@@ -281,6 +324,10 @@ func (a *app) startReservationMonitor() {
 // manual is true, all waiting reservations are checked immediately regardless
 // of per-item cooldown.
 func (a *app) checkReservations(manual bool) {
+	a.checkReservationsMode(manual, false)
+}
+
+func (a *app) checkReservationsMode(manual, enrichUndated bool) {
 	if a.reserveChecking {
 		return
 	}
@@ -290,7 +337,7 @@ func (a *app) checkReservations(manual bool) {
 		if r.Released {
 			continue
 		}
-		if manual || r.shouldCheck(now) {
+		if manual || r.shouldCheck(now) || (enrichUndated && r.PublishAt.IsZero()) {
 			targets = append(targets, r)
 		}
 	}
@@ -301,10 +348,13 @@ func (a *app) checkReservations(manual bool) {
 		return
 	}
 	a.reserveChecking = true
+	checkFn := checkSeriesRelease
+	probeFn := probeReservation
 	go func() {
 		type outcome struct {
 			id       string
 			detail   *hongguo.Detail
+			probe    *hongguo.ReservationProbe
 			released bool
 			err      error
 		}
@@ -319,8 +369,21 @@ func (a *app) checkReservations(manual bool) {
 				defer func() { <-sem }()
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				d, ok, err := checkSeriesRelease(ctx, r.Series.ID)
-				results[i] = outcome{id: r.Series.ID, detail: d, released: ok, err: err}
+				d, ok, err := checkFn(ctx, r.Series.ID)
+				var probe *hongguo.ReservationProbe
+				needProbe := !ok && ctx.Err() == nil && probeFn != nil &&
+					(err != nil || r.PublishAt.IsZero() || !now.Before(r.PublishAt))
+				if needProbe {
+					if p, pErr := probeFn(ctx, r.Series.ID, r.Series.Title); pErr == nil && p != nil {
+						probe = p
+						if p.Released && p.Detail != nil && len(p.Detail.VIDs) > 0 {
+							d, ok, err = p.Detail, true, nil
+						} else if err != nil && (!p.PublishAt.IsZero() || p.ReleaseNote != "") {
+							err = nil
+						}
+					}
+				}
+				results[i] = outcome{id: r.Series.ID, detail: d, probe: probe, released: ok, err: err}
 			}(idx, item)
 		}
 		wg.Wait()
@@ -329,6 +392,7 @@ func (a *app) checkReservations(manual bool) {
 		a.runOnUI(func() {
 			a.reserveChecking = false
 			changed := false
+			scheduleUpdated := 0
 			var newlyReleased []reservation
 			for _, res := range results {
 				idx := a.reservationIndex(res.id)
@@ -340,38 +404,16 @@ func (a *app) checkReservations(manual bool) {
 					changed = true
 				}
 				if res.released && !a.reservations[idx].Released {
-					r := &a.reservations[idx]
-					r.Released = true
-					r.ReleasedAt = checkedAt
-					r.Seen = false
-					if res.detail != nil {
-						if res.detail.Title != "" {
-							r.Series.Title = res.detail.Title
-						}
-						if res.detail.Cover != "" {
-							r.Series.Cover = res.detail.Cover
-						}
-						if res.detail.Intro != "" {
-							r.Series.Intro = res.detail.Intro
-						}
-						if res.detail.EpisodeCount > 0 {
-							r.Series.EpisodeCount = res.detail.EpisodeCount
-						}
-						if res.detail.EpisodeLabel != "" {
-							r.Series.EpisodeLabel = res.detail.EpisodeLabel
-						}
-						a.episodeCache[r.Series.ID] = res.detail
-					}
-					if !r.Notified {
-						r.Notified = true
-						sendDesktopNotification(
-							reserveNotifyPrefix+r.Series.ID,
-							"预约的剧集已上线",
-							fmt.Sprintf("《%s》现已开播，点击立即观看", r.Series.Title),
-						)
-					}
-					newlyReleased = append(newlyReleased, *r)
+					released := a.applyReservationRelease(idx, res.detail, checkedAt, false, true)
+					newlyReleased = append(newlyReleased, released)
 					changed = true
+					continue
+				}
+				if res.probe != nil && !a.reservations[idx].Released {
+					if a.applyReservationProbeMeta(idx, res.probe) {
+						scheduleUpdated++
+						changed = true
+					}
 				}
 			}
 			if changed {
@@ -392,10 +434,111 @@ func (a *app) checkReservations(manual bool) {
 					onTap:  func() { a.go_("mylist"); a.scroll("mylist").Y = 0 },
 				}
 			} else if manual {
-				a.pendingToast = "已检查全部预约剧集，暂未有新剧上线"
+				if scheduleUpdated > 0 {
+					a.pendingToast = fmt.Sprintf("已更新 %d 部预约剧集的上线时间，暂未有新剧上线", scheduleUpdated)
+				} else {
+					a.pendingToast = "已检查全部预约剧集，暂未有新剧上线"
+				}
 			}
 		})
 	}()
+}
+
+// applyReservationRelease flips a reservation at idx to released, migrating its
+// series ID when Hongguo retired the placeholder ID and published episodes under
+// a new live ID. Must be called on the UI thread.
+func (a *app) applyReservationRelease(idx int, detail *hongguo.Detail, at time.Time, seen, notify bool) reservation {
+	oldID := a.reservations[idx].Series.ID
+	if detail != nil && detail.ID != "" && detail.ID != oldID {
+		// Drop any duplicate entry already tracking the new live ID.
+		for j := len(a.reservations) - 1; j >= 0; j-- {
+			if j != idx && a.reservations[j].Series.ID == detail.ID {
+				a.reservations = append(a.reservations[:j:j], a.reservations[j+1:]...)
+				if j < idx {
+					idx--
+				}
+			}
+		}
+		a.reservations[idx].Series.ID = detail.ID
+	}
+	r := &a.reservations[idx]
+	r.Released = true
+	r.ReleasedAt = at
+	r.Seen = seen
+	if detail != nil {
+		if detail.Title != "" {
+			r.Series.Title = detail.Title
+		}
+		if detail.Cover != "" {
+			r.Series.Cover = detail.Cover
+		}
+		if detail.Intro != "" {
+			r.Series.Intro = detail.Intro
+		}
+		if detail.EpisodeCount > 0 {
+			r.Series.EpisodeCount = detail.EpisodeCount
+		}
+		if detail.EpisodeLabel != "" {
+			r.Series.EpisodeLabel = detail.EpisodeLabel
+		}
+		a.episodeCache[r.Series.ID] = detail
+		if a.detailsOpen && (a.detailsOf.ID == oldID || a.detailsOf.ID == r.Series.ID) {
+			a.details = detail
+			a.detailsOf = r.Series
+			a.detailsUpcoming = false
+			a.detailsErr = ""
+		}
+	}
+	if notify && !r.Notified {
+		r.Notified = true
+		sendDesktopNotification(
+			reserveNotifyPrefix+r.Series.ID,
+			"预约的剧集已上线",
+			fmt.Sprintf("《%s》现已开播，点击立即观看", r.Series.Title),
+		)
+	}
+	return *r
+}
+
+// applyReservationProbeMeta merges discovered schedule metadata into a waiting
+// reservation and refreshes an open details dialog if it shows the same drama.
+func (a *app) applyReservationProbeMeta(idx int, p *hongguo.ReservationProbe) bool {
+	if p == nil || idx < 0 || idx >= len(a.reservations) {
+		return false
+	}
+	r := &a.reservations[idx]
+	changed := false
+	if !p.PublishAt.IsZero() && !p.PublishAt.Equal(r.PublishAt) {
+		r.PublishAt = p.PublishAt
+		changed = true
+	}
+	if note := strings.TrimSpace(p.ReleaseNote); note != "" && note != r.ReleaseNote {
+		r.ReleaseNote = note
+		changed = true
+	}
+	if heat := strings.TrimSpace(p.ReserveHeat); heat != "" && heat != r.ReserveHeat {
+		r.ReserveHeat = heat
+		changed = true
+	}
+	if intro := strings.TrimSpace(p.Intro); intro != "" && r.Series.Intro == "" {
+		r.Series.Intro = intro
+		changed = true
+	}
+	if changed && a.detailsOpen && a.detailsOf.ID == r.Series.ID {
+		if !r.PublishAt.IsZero() {
+			a.detailsPublishAt = r.PublishAt
+		}
+		if r.ReleaseNote != "" {
+			a.detailsReleaseNote = r.ReleaseNote
+		}
+		if r.ReserveHeat != "" {
+			a.detailsReserveHeat = r.ReserveHeat
+		}
+		if r.Series.Intro != "" && a.detailsOf.Intro == "" {
+			a.detailsOf.Intro = r.Series.Intro
+		}
+	}
+	return changed
 }
 
 // syncReservationsFromCalendar opportunistically updates waiting reservations
@@ -408,23 +551,50 @@ func (a *app) syncReservationsFromCalendar(items []hongguo.NewReleaseItem) {
 	changed := false
 	for _, it := range items {
 		idx := a.reservationIndex(it.ID)
+		if idx < 0 && it.Online {
+			// Hongguo may publish the live episodes under a new series ID; fall
+			// back to exact folded-title matching for waiting reservations.
+			for i, cand := range a.reservations {
+				if !cand.Released && hongguo.IsSeriesTitleMatch(it.Title, cand.Series.Title) {
+					idx = i
+					break
+				}
+			}
+		}
 		if idx < 0 {
 			continue
 		}
 		r := &a.reservations[idx]
-		if !it.PublishAt.IsZero() && r.PublishAt.IsZero() {
+		if !it.PublishAt.IsZero() && !it.PublishAt.Equal(r.PublishAt) && !it.Online {
 			r.PublishAt = it.PublishAt
 			changed = true
 		}
-		if it.Note != "" && r.ReleaseNote == "" {
+		if it.Note != "" && it.Note != r.ReleaseNote && !it.Online {
 			r.ReleaseNote = it.Note
 			changed = true
 		}
-		if it.ReserveHeat != "" && !it.Online {
+		if it.ReserveHeat != "" && !it.Online && it.ReserveHeat != r.ReserveHeat {
 			r.ReserveHeat = it.ReserveHeat
 			changed = true
 		}
+		if it.Intro != "" && r.Series.Intro == "" {
+			r.Series.Intro = it.Intro
+			changed = true
+		}
 		if it.Online && !r.Released {
+			oldID := r.Series.ID
+			if it.ID != "" && it.ID != oldID {
+				for j := len(a.reservations) - 1; j >= 0; j-- {
+					if j != idx && a.reservations[j].Series.ID == it.ID {
+						a.reservations = append(a.reservations[:j:j], a.reservations[j+1:]...)
+						if j < idx {
+							idx--
+						}
+					}
+				}
+				r = &a.reservations[idx]
+				r.Series.ID = it.ID
+			}
 			r.Released = true
 			r.ReleasedAt = now
 			r.Seen = false
@@ -448,6 +618,72 @@ func (a *app) syncReservationsFromCalendar(items []hongguo.NewReleaseItem) {
 	}
 }
 
+// syncReservationsFromSubscribeRank opportunistically fills release notes and
+// reservation heat for local reservations seen on official reservation charts.
+func (a *app) syncReservationsFromSubscribeRank(items []hongguo.SubscribeRankItem) {
+	if len(a.reservations) == 0 || len(items) == 0 {
+		return
+	}
+	changed := false
+	for _, it := range items {
+		idx := a.reservationIndex(it.ID)
+		if idx < 0 || a.reservations[idx].Released {
+			continue
+		}
+		r := &a.reservations[idx]
+		if it.ReleaseNote != "" && it.ReleaseNote != r.ReleaseNote {
+			r.ReleaseNote = it.ReleaseNote
+			changed = true
+		}
+		heat := it.ReserveHeat
+		if heat == "" {
+			heat = it.Expect
+		}
+		if heat != "" && r.ReserveHeat == "" {
+			r.ReserveHeat = heat
+			changed = true
+		}
+		if it.Intro != "" && r.Series.Intro == "" {
+			r.Series.Intro = it.Intro
+			changed = true
+		}
+	}
+	if changed {
+		a.saveReservations()
+	}
+}
+
+// syncReservationsFromSeasons opportunistically fills release notes/heat from
+// loaded multi-season panels and flips a reservation if its season is now live.
+func (a *app) syncReservationsFromSeasons(seasons []hongguo.Season) {
+	if len(a.reservations) == 0 || len(seasons) == 0 {
+		return
+	}
+	changed := false
+	for _, se := range seasons {
+		idx := a.reservationIndex(se.ID)
+		if idx < 0 || a.reservations[idx].Released {
+			continue
+		}
+		r := &a.reservations[idx]
+		if se.ReleaseNote != "" && se.ReleaseNote != r.ReleaseNote {
+			r.ReleaseNote = se.ReleaseNote
+			changed = true
+		}
+		if se.ReserveHeat != "" && se.ReserveHeat != r.ReserveHeat {
+			r.ReserveHeat = se.ReserveHeat
+			changed = true
+		}
+		if se.Intro != "" && r.Series.Intro == "" {
+			r.Series.Intro = se.Intro
+			changed = true
+		}
+	}
+	if changed {
+		a.saveReservations()
+	}
+}
+
 // formatReleaseTime formats PublishAt in local timezone, falling back to note.
 func formatReleaseTime(publishAt time.Time, note string) string {
 	if !publishAt.IsZero() {
@@ -456,16 +692,29 @@ func formatReleaseTime(publishAt time.Time, note string) string {
 		y1, m1, d1 := now.Date()
 		y2, m2, d2 := loc.Date()
 		dayDiff := int(time.Date(y2, m2, d2, 0, 0, 0, 0, now.Location()).Sub(time.Date(y1, m1, d1, 0, 0, 0, 0, now.Location())).Hours() / 24)
+		hasClock := loc.Hour() != 0 || loc.Minute() != 0
 		hm := loc.Format("15:04")
 		switch dayDiff {
 		case 0:
-			return "今天 " + hm + " 上线"
+			if hasClock {
+				return "今天 " + hm + " 上线"
+			}
+			return "今天上线"
 		case 1:
-			return "明天 " + hm + " 上线"
+			if hasClock {
+				return "明天 " + hm + " 上线"
+			}
+			return "明天上线"
 		case 2:
-			return "后天 " + hm + " 上线"
+			if hasClock {
+				return "后天 " + hm + " 上线"
+			}
+			return "后天上线"
 		default:
-			return fmt.Sprintf("%d月%d日 %s 上线", int(m2), d2, hm)
+			if hasClock {
+				return fmt.Sprintf("%d月%d日 %s 上线", int(m2), d2, hm)
+			}
+			return fmt.Sprintf("%d月%d日上线", int(m2), d2)
 		}
 	}
 	if note = strings.TrimSpace(note); note != "" {

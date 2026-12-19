@@ -218,7 +218,11 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 	}
 	if row.Clicked() && !cur {
 		if unreleased {
-			a.showUpcomingDetails(s.Series, time.Time{}, "", s.Heat)
+			heat := s.ReserveHeat
+			if heat == "" {
+				heat = s.Heat
+			}
+			a.showUpcomingDetails(s.Series, time.Time{}, s.ReleaseNote, heat)
 		} else {
 			a.open(s.Series)
 		}
@@ -243,8 +247,10 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 			switch {
 			case cur:
 			case unreleased:
-				if r, ok := a.reservationOf(s.ID); ok && !r.PublishAt.IsZero() {
+				if r, ok := a.reservationOf(s.ID); ok && (!r.PublishAt.IsZero() || r.ReleaseNote != "") {
 					sub += " · " + formatReleaseTime(r.PublishAt, r.ReleaseNote)
+				} else if s.ReleaseNote != "" {
+					sub += " · " + s.ReleaseNote
 				} else {
 					sub += " · 待上线 · 可预约"
 				}
@@ -266,7 +272,11 @@ func (a *app) seasonRow(c *ui.Context, s hongguo.Season, width float32) {
 			return
 		}
 		if unreleased {
-			a.reservePill(c, "season-res-"+s.ID, s.Series, time.Time{}, "", s.Heat, false)
+			heat := s.ReserveHeat
+			if heat == "" {
+				heat = s.Heat
+			}
+			a.reservePill(c, "season-res-"+s.ID, s.Series, time.Time{}, s.ReleaseNote, heat, false)
 			return
 		}
 		label := "播放"
@@ -379,6 +389,7 @@ func (a *app) toggleFollow(c *ui.Context, album string, seasons []hongguo.Season
 
 // seasonsLoaded keeps a followed collection's seasons up to date.
 func (a *app) seasonsLoaded(album string, seasons []hongguo.Season) {
+	a.syncReservationsFromSeasons(seasons)
 	playable := playableSeasons(seasons)
 	i := a.followIndex(album)
 	if i < 0 || len(playable) < len(a.albums[i].Seasons) {
