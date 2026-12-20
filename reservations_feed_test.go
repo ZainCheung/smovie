@@ -658,6 +658,131 @@ func TestReservationCheckReplacementIDAndScheduleEnrichment(t *testing.T) {
 	}
 }
 
+func TestFeedPlayErrorRetryReenterAndEmptyEpisodes(t *testing.T) {
+	oldDiscover := fetchDiscoverFeed
+	oldFetchEp := fetchEpisodes
+	oldResolve := resolvePlay
+	t.Cleanup(func() {
+		fetchDiscoverFeed = oldDiscover
+		fetchEpisodes = oldFetchEp
+		resolvePlay = oldResolve
+	})
+
+	s1 := hongguo.Series{ID: "7691938290202577944", Title: "公路求生榜一第一季", EpisodeCount: 132, EpisodeLabel: "全132集"}
+	s2 := hongguo.Series{ID: "7691938290202577999", Title: "空分集测试剧", EpisodeCount: 0}
+	fetchDiscoverFeed = func(ctx context.Context, channel, cursor string) (*hongguo.DiscoverPage, error) {
+		return &hongguo.DiscoverPage{
+			Channel: channel,
+			Items:   []hongguo.Series{s1, s2},
+			HasMore: false,
+		}, nil
+	}
+	fetchEpisodes = func(ctx context.Context, seriesID string) (*hongguo.Detail, error) {
+		if seriesID == s2.ID {
+			return &hongguo.Detail{Series: s2, VIDs: nil}, nil
+		}
+		return &hongguo.Detail{Series: s1, VIDs: []string{"7691941013878754329"}}, nil
+	}
+
+	var resolveCalls int
+	var mu sync.Mutex
+	failResolve := true
+	resolvePlay = func(ctx context.Context, vid string, maxPx int) (*hongguo.PlayInfo, error) {
+		mu.Lock()
+		resolveCalls++
+		shouldFail := failResolve
+		mu.Unlock()
+		if shouldFail {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, context.Canceled
+	}
+
+	a := newTestUIApp(t)
+	a.lib = &library{dir: t.TempDir(), jobs: map[string]*job{}, quals: map[string][]int{}}
+	a.lib.limit.Store(1 << 20)
+	t.Cleanup(func() {
+		a.cancelFeedTimers()
+		time.Sleep(30 * time.Millisecond)
+	})
+
+	// 1. Entering feed when resolve fails must propagate the job error into feedMeta.
+	a.go_("feed")
+	waitUntil(t, a, func() bool {
+		return a.job != nil && a.job.Finished() && a.server.feed.Err != ""
+	})
+	if a.server.feed.Err == "" {
+		t.Fatal("expected feedMeta.Err to surface media job error instead of spinning forever")
+	}
+
+	// 2. Clicking retry while on the same series must bypass the same-series shortcut and re-resolve.
+	mu.Lock()
+	beforeRetry := resolveCalls
+	mu.Unlock()
+	a.feedActionFromPlayer("retry", "")
+	waitUntil(t, a, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return resolveCalls > beforeRetry && a.job != nil && a.job.Finished()
+	})
+
+	// 3. Leaving and re-entering feed when previous job failed must also retry automatically.
+	mu.Lock()
+	beforeReenter := resolveCalls
+	mu.Unlock()
+	a.go_("home")
+	a.go_("feed")
+	waitUntil(t, a, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return resolveCalls > beforeReenter && a.job != nil && a.job.Finished()
+	})
+
+	// 4. Moving to a series with empty VIDs must set detailErr instead of stalling.
+	a.feedStep(1)
+	waitUntil(t, a, func() bool {
+		return a.detailErr != "" && a.server.feed.Err == a.detailErr
+	})
+}
+
+func TestTellPlayerPreservesFIFOOrder(t *testing.T) {
+	a := newTestUIApp(t)
+	var mu sync.Mutex
+	var got []string
+	done := make(chan struct{})
+	const total = 20
+	a.playerEvalHook = func(script string) {
+		if len(got)%2 == 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		mu.Lock()
+		got = append(got, script)
+		n := len(got)
+		mu.Unlock()
+		if n == total {
+			close(done)
+		}
+	}
+
+	for i := 0; i < total; i++ {
+		a.tellPlayer("smovie.feedMeta", map[string]int{"seq": i})
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for tellPlayer FIFO queue, got %d/%d", len(got), total)
+	}
+	for i := 0; i < total; i++ {
+		want := `window.smovie && smovie.feedMeta({"seq":` + string(rune('0'+i/10)) + string(rune('0'+i%10)) + `})`
+		if i < 10 {
+			want = `window.smovie && smovie.feedMeta({"seq":` + string(rune('0'+i)) + `})`
+		}
+		if got[i] != want {
+			t.Fatalf("eval[%d] out of order: got %q, want %q", i, got[i], want)
+		}
+	}
+}
+
 func waitUntil(t *testing.T, a *app, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

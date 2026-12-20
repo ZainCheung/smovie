@@ -82,7 +82,8 @@ func (a *app) buildFeedMeta() feedMeta {
 	}
 	if s, ok := a.currentFeedItem(); ok {
 		display := s
-		if a.detail != nil && a.detail.ID == s.ID {
+		sameDetail := a.detail != nil && (a.detail.ID == s.ID || (a.series != nil && a.series.ID == s.ID))
+		if sameDetail {
 			display = a.detail.Series
 		}
 		fm.SeriesID = display.ID
@@ -91,11 +92,14 @@ func (a *app) buildFeedMeta() feedMeta {
 		fm.Intro = display.Intro
 		fm.Tags = firstN(display.Tags, 4)
 		fm.InMyList = a.inMyList(display.ID)
-		if a.detail != nil && a.detail.ID == s.ID && a.current >= 0 {
+		if sameDetail && a.current >= 0 && a.current < len(a.detail.VIDs) {
 			fm.EpLabel = fmt.Sprintf("第 %d 集 / 共 %d 集", a.current+1, len(a.detail.VIDs))
 			if a.current+1 < len(a.detail.VIDs) {
 				fm.HasNextEp = true
 				fm.NextEpNum = a.current + 2
+			}
+			if fm.Err == "" && a.job != nil && a.job.Finished() && a.job.err != nil {
+				fm.Err = a.job.err.Error()
 			}
 		} else if display.EpisodeLabel != "" {
 			fm.EpLabel = display.EpisodeLabel
@@ -309,7 +313,7 @@ func (a *app) feedActionFromPlayer(action, value string) {
 			a.loadDiscoverStream(a.feedChannel, false)
 		case "retry":
 			if s, ok := a.currentFeedItem(); ok {
-				a.scheduleFeedPlay(s, 0)
+				a.scheduleFeedPlayForce(s, 0, true)
 			} else {
 				a.loadDiscoverStream(a.feedChannel, false)
 			}
@@ -321,13 +325,42 @@ func (a *app) feedActionFromPlayer(action, value string) {
 // resolving/playing after delay so rapid Up/Down scrolling never floods
 // upstream playback endpoints.
 func (a *app) scheduleFeedPlay(s hongguo.Series, delay time.Duration) {
+	a.scheduleFeedPlayForce(s, delay, false)
+}
+
+func (a *app) scheduleFeedPlayForce(s hongguo.Series, delay time.Duration, force bool) {
 	a.cancelFeedTimers()
 	a.feedPlaySeq++
 	seq := a.feedPlaySeq
 
-	if a.series != nil && a.series.ID == s.ID && a.detail != nil && a.current >= 0 {
+	sameSeries := a.series != nil && a.series.ID == s.ID && a.detail != nil && a.current >= 0 && a.current < len(a.detail.VIDs)
+	if sameSeries && !force {
+		key := a.mediaKey(a.detail.VIDs[a.current])
+		jobHealthy := a.job != nil && (!a.job.Finished() || (a.job.err == nil && a.lib.cached(key)))
+		if jobHealthy {
+			a.feedPendingPlay = false
+			info := a.episode(a.current, a.resumeAt(a.current))
+			if a.server != nil {
+				a.server.setCurrent(info)
+			}
+			a.syncFeedMeta()
+			a.tellPlayer("smovie.load", info)
+			return
+		}
+		// Previous load failed or its cache disappeared: invalidate and re-play cleanly.
+		a.lib.invalidate(key)
 		a.feedPendingPlay = false
-		a.syncFeedMeta()
+		a.detailErr = ""
+		a.play(a.current)
+		a.scheduleFeedPrefetchNext(seq)
+		return
+	}
+	if sameSeries && force {
+		a.lib.invalidate(a.mediaKey(a.detail.VIDs[a.current]))
+		a.feedPendingPlay = false
+		a.detailErr = ""
+		a.play(a.current)
+		a.scheduleFeedPrefetchNext(seq)
 		return
 	}
 
@@ -350,6 +383,11 @@ func (a *app) scheduleFeedPlay(s hongguo.Series, delay time.Duration) {
 			}
 			if err != nil {
 				a.detailErr = err.Error()
+				a.syncFeedMeta()
+				return
+			}
+			if d == nil || len(d.VIDs) == 0 {
+				a.detailErr = "该剧暂无可播放分集"
 				a.syncFeedMeta()
 				return
 			}

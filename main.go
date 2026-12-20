@@ -114,6 +114,13 @@ type app struct {
 	// uiTestMu serializes headless test callbacks when a.win is nil.
 	uiTestMu sync.Mutex
 
+	// playerEvalMu serializes page.Eval calls issued by tellPlayer in FIFO order
+	// so rapid pause/feedMeta/load sequences cannot race in the WebView.
+	playerEvalMu      sync.Mutex
+	playerEvalQueue   []string
+	playerEvalRunning bool
+	playerEvalHook    func(script string)
+
 	saved      settings // as last saved
 	videoCache int      // index of videoCacheSizes
 	quality    int      // the highest resolution to play; 0 for any
@@ -569,7 +576,13 @@ func (a *app) playAt(index int, start float64) {
 	go func() {
 		<-j.done
 		a.runOnUI(func() {
-			if seq != a.playSeq || j.err != nil {
+			if seq != a.playSeq {
+				return
+			}
+			if j.err != nil {
+				if a.page == "feed" {
+					a.syncFeedMeta()
+				}
 				return
 			}
 			// Prefetch the next episode so continuous play does not wait,
@@ -610,15 +623,44 @@ func (a *app) episode(index int, start float64) episodeInfo {
 	return episodeInfo{VID: vid, Key: a.mediaKey(vid), SeriesID: a.detail.ID, Ep: index + 1, Total: len(a.detail.VIDs), Title: a.detail.Title, Poster: a.detail.Cover, Start: start, HoldLock: a.holdLock, AutoNext: a.autoNext}
 }
 
-// tellPlayer calls a function of the player page with a JSON argument.
-// A page still loading misses it, and reads the episode from /current.
+// tellPlayer calls a function of the player page with a JSON argument in strict
+// FIFO order. A page still loading misses it, and reads the state from /current
+// and /feed/state.
 func (a *app) tellPlayer(fn string, arg any) {
-	if a.player == nil {
+	if a.player == nil && a.playerEvalHook == nil {
 		return // not made yet, or in tests
 	}
 	data, _ := json.Marshal(arg)
-	page := a.player.Page()
-	go func() { _, _ = page.Eval(fmt.Sprintf("window.smovie && %s(%s)", fn, data)) }()
+	script := fmt.Sprintf("window.smovie && %s(%s)", fn, data)
+	var eval func(string)
+	if a.playerEvalHook != nil {
+		eval = a.playerEvalHook
+	} else {
+		page := a.player.Page()
+		eval = func(s string) { _, _ = page.Eval(s) }
+	}
+	a.playerEvalMu.Lock()
+	a.playerEvalQueue = append(a.playerEvalQueue, script)
+	if a.playerEvalRunning {
+		a.playerEvalMu.Unlock()
+		return
+	}
+	a.playerEvalRunning = true
+	a.playerEvalMu.Unlock()
+	go func() {
+		for {
+			a.playerEvalMu.Lock()
+			if len(a.playerEvalQueue) == 0 {
+				a.playerEvalRunning = false
+				a.playerEvalMu.Unlock()
+				return
+			}
+			next := a.playerEvalQueue[0]
+			a.playerEvalQueue = a.playerEvalQueue[1:]
+			a.playerEvalMu.Unlock()
+			eval(next)
+		}
+	}()
 }
 
 // step plays the episode before (-1) or after (+1) vid, when vid still
@@ -644,8 +686,9 @@ func (a *app) setQuality(vid string, px int, pos float64) {
 }
 
 func (a *app) retry(vid string) {
-	a.win.Update(func() {
+	a.runOnUI(func() {
 		if a.isCurrent(vid) {
+			a.lib.invalidate(a.mediaKey(vid))
 			a.play(a.current)
 		}
 	})

@@ -158,8 +158,16 @@ func (l *library) streaming(key string) *job {
 func (l *library) ensure(key string) *job {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if j, ok := l.jobs[key]; ok && (!j.Finished() || j.err == nil) {
-		return j
+	if j, ok := l.jobs[key]; ok {
+		if !j.Finished() {
+			return j
+		}
+		if j.err == nil && l.cached(key) {
+			now := time.Now()
+			_ = os.Chtimes(l.path(key), now, now)
+			return j
+		}
+		delete(l.jobs, key)
 	}
 	j := &job{done: make(chan struct{})}
 	l.jobs[key] = j
@@ -316,6 +324,21 @@ type episodeStatus struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// invalidate discards a finished job and any broken cache file for key so the
+// next ensure performs a clean resolve and download.
+func (l *library) invalidate(key string) {
+	l.mu.Lock()
+	j := l.jobs[key]
+	if j != nil && j.Finished() {
+		delete(l.jobs, key)
+	}
+	l.mu.Unlock()
+	if j == nil || j.Finished() {
+		_ = os.Remove(l.path(key))
+		_ = os.Remove(l.partPath(key))
+	}
+}
+
 func (l *library) status(key string) episodeStatus {
 	vid, _ := splitKey(key)
 	l.mu.Lock()
@@ -329,8 +352,12 @@ func (l *library) status(key string) episodeStatus {
 		return episodeStatus{Phase: "resolving", Qualities: quals}
 	}
 	st := episodeStatus{Phase: j.Phase(), Received: j.received.Load(), Total: j.total.Load(), Quality: j.Quality(), Stream: j.stream.Load(), Qualities: quals}
-	if j.Finished() && j.err != nil {
-		st.Phase, st.Error = "error", j.err.Error()
+	if j.Finished() {
+		if j.err != nil {
+			st.Phase, st.Error = "error", j.err.Error()
+		} else if !l.cached(key) {
+			st.Phase, st.Error = "error", "本地缓存已失效，请重试"
+		}
 	}
 	return st
 }

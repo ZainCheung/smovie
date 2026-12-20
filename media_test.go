@@ -320,3 +320,46 @@ func TestEpisodeDanmakuShared(t *testing.T) {
 		t.Fatalf("calls = %d, err %v", calls.Load(), err)
 	}
 }
+
+func TestLibraryEnsureRecoversAfterCacheFileDeleted(t *testing.T) {
+	old := resolvePlay
+	t.Cleanup(func() { resolvePlay = old })
+
+	payload := []byte("recovered-mp4-bytes")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	var resolves atomic.Int32
+	resolvePlay = func(ctx context.Context, vid string, px int) (*hongguo.PlayInfo, error) {
+		resolves.Add(1)
+		return &hongguo.PlayInfo{VID: vid, URL: srv.URL + "/ep.mp4", Quality: "720P"}, nil
+	}
+
+	l := &library{dir: t.TempDir(), jobs: map[string]*job{}, quals: map[string][]int{}}
+	l.limit.Store(1 << 20)
+
+	j1 := l.ensure("555")
+	<-j1.done
+	if j1.err != nil || !l.cached("555") {
+		t.Fatalf("first download failed: err=%v cached=%v", j1.err, l.cached("555"))
+	}
+
+	// Simulate cache eviction / external removal leaving a stale finished job in memory.
+	if err := os.Remove(l.path("555")); err != nil {
+		t.Fatal(err)
+	}
+	st := l.status("555")
+	if st.Phase != "error" {
+		t.Fatalf("expected status=error when cached file is gone, got %+v", st)
+	}
+
+	// ensure must discard the zombie job and download again.
+	j2 := l.ensure("555")
+	<-j2.done
+	if j2.err != nil || !l.cached("555") || resolves.Load() != 2 {
+		t.Fatalf("recovery failed: err=%v cached=%v resolves=%d", j2.err, l.cached("555"), resolves.Load())
+	}
+}

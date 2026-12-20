@@ -767,7 +767,15 @@ function load(info) {
   if (!info || !info.vid) return;
   info.key = info.key || info.vid;
   hold.lockable = !!info.holdLock;
-  if (cur && cur.key === info.key && v.getAttribute('src')) { cur = info; refreshNav(); return; }
+  if (cur && cur.key === info.key && v.getAttribute('src') && !v.error && $('error').hidden) {
+    cur = info;
+    feedPlayErr = '';
+    feedLoadSub = '';
+    refreshNav();
+    if (v.paused && !v.ended) v.play().catch(() => syncPaused());
+    paintFeed();
+    return;
+  }
   if (lift) lift();
   if (retire) retire();
   queued = null;
@@ -780,6 +788,8 @@ function load(info) {
   const seamless = advancing && cur && info.ep === cur.ep + 1;
   if (!seamless) unfreeze();
   cur = info; sent = false; const my = ++token;
+  feedPlayErr = '';
+  feedLoadSub = '正在加载第 ' + info.ep + ' 集…';
   $('ltitle').textContent = '第 ' + info.ep + ' 集';
   $('lsub').textContent = switching ? '正在切换至 ' + switching.label + '…' : '正在获取片源…';
   $('lprog').hidden = true;
@@ -867,12 +877,13 @@ function takeSpare(info, ending) {
   clearTimeout(loadingTimer);
   quals = []; switching = null;
   cur = info; sent = false; token++;
+  feedPlayErr = ''; feedLoadSub = '';
   advancing = true; // no controls until it shows: firstFrame
   syncPaused();
   show('loading', false); show('error', false); show('ended', false);
   dmLoad(info); refreshNav(); setMetadata(info);
   v.dispatchEvent(new Event('loadedmetadata')); // it had that as the spare: its rate, size and controls
-  v.play().catch(() => {});
+  v.play().catch(() => { unfreeze(); syncPaused(); });
   let timer = 0;
   lift = () => {
     lift = null; clearTimeout(timer);
@@ -916,15 +927,28 @@ async function poll(my) {
   if (my !== token) return;
   if (st.qualities && st.qualities.length) quals = st.qualities;
   if (st.phase === 'ready' || st.stream) {
-    show('loading', false);
+    feedPlayErr = '';
+    feedLoadSub = '';
     v.src = '/media/' + cur.key + '.mp4';
+    show('loading', false);
     v.play().catch(() => syncPaused());
     return;
   }
-  if (st.phase === 'error') { show('loading', false); $('emsg').textContent = st.error || '未知错误'; show('error', true); return; }
+  if (st.phase === 'error') {
+    const errMsg = st.error || '未知错误';
+    feedPlayErr = errMsg;
+    feedLoadSub = '';
+    show('loading', false);
+    $('emsg').textContent = errMsg;
+    show('error', true);
+    return;
+  }
   const mb = n => (n / 1048576).toFixed(1);
-  $('lsub').textContent = switching ? '正在切换至 ' + switching.label + '…' : st.phase === 'downloading' ? ('正在缓冲 ' + (st.quality || '') + (st.total ? '  ' + mb(st.received) + ' / ' + mb(st.total) + ' MB' : ''))
+  const sub = switching ? '正在切换至 ' + switching.label + '…' : st.phase === 'downloading' ? ('正在缓冲 ' + (st.quality || '') + (st.total ? '  ' + mb(st.received) + ' / ' + mb(st.total) + ' MB' : ''))
     : st.phase === 'decrypting' ? '正在解密…' : '正在获取片源…';
+  $('lsub').textContent = sub;
+  feedLoadSub = '第 ' + cur.ep + ' 集 · ' + sub;
+  if (feedMode) paintFeed();
   $('lprog').hidden = !(st.phase === 'downloading' && st.total);
   if (st.total) $('lprog').firstElementChild.style.width = (100 * st.received / st.total) + '%';
   setTimeout(() => poll(my), 250);
@@ -1093,6 +1117,8 @@ $('dmb').onclick = dmToggle;
 
 let feedMode = false;
 let feedData = null;
+let feedPlayErr = '';
+let feedLoadSub = '';
 let lastFeedWheel = 0;
 function paintFeed() {
   document.body.classList.toggle('feed', feedMode);
@@ -1119,28 +1145,38 @@ function paintFeed() {
   if (f.hasNextEp) $('fc-next-ep').textContent = '第 ' + f.nextEpNum + ' 集';
   $('fc-prev').disabled = f.index <= 0;
 
-  const sameSeriesPlaying = !!(cur && f.seriesId && cur.seriesId === f.seriesId && v.getAttribute('src') && !f.pending && !f.err);
+  const sameCur = !!(cur && f.seriesId && cur.seriesId === f.seriesId);
+  const errMsg = f.err || (sameCur ? feedPlayErr : '');
+  const sameSeriesPlaying = !!(sameCur && v.getAttribute('src') && !f.pending && !errMsg);
   if (sameSeriesPlaying) {
     coverEl.classList.remove('show');
   } else {
     $('feed-cover-bg').style.backgroundImage = f.cover ? 'url("' + f.cover.replace(/"/g, '') + '")' : '';
     $('fc-load-title').textContent = f.title || '正在准备推荐短剧…';
-    if (f.err) {
+    if (errMsg) {
       $('fc-spin').hidden = true;
-      $('fc-load-sub').textContent = f.err;
+      $('fc-load-sub').textContent = errMsg;
       $('fc-retry').hidden = false;
     } else {
       $('fc-spin').hidden = false;
-      $('fc-load-sub').textContent = f.pending ? '松手即将播放…' : (f.title ? '正在加载第 1 集…' : '正在加载推荐流…');
+      $('fc-load-sub').textContent = f.pending ? '松手即将播放…' : (sameCur && feedLoadSub ? feedLoadSub : (f.title ? '正在加载第 1 集…' : '正在加载推荐流…'));
       $('fc-retry').hidden = true;
     }
     coverEl.classList.add('show');
   }
 }
-window.smovie = { load, pause: () => { hold.paused = false; holdEnd(true); v.pause(); }, exitFullScreen: exitFS,
+window.smovie = { load, pause: () => { hold.paused = false; holdEnd(true); v.pause(); },
+  resume: () => { if (cur && v.getAttribute('src') && v.paused && !v.ended && $('error').hidden) v.play().catch(() => syncPaused()); paintFeed(); },
+  exitFullScreen: exitFS,
   fullScreen: on => document.body.classList.toggle('full', !!on),
   feedMode: on => { feedMode = !!on; paintFeed(); },
-  feedMeta: m => { feedData = m; if (m && typeof m.active === 'boolean') feedMode = !!m.active; paintFeed(); },
+  feedMeta: m => {
+    const prevID = feedData && feedData.seriesId;
+    feedData = m;
+    if (m && typeof m.active === 'boolean') feedMode = !!m.active;
+    if (!m || !m.active || (m.seriesId && m.seriesId !== prevID)) { feedPlayErr = ''; feedLoadSub = ''; }
+    paintFeed();
+  },
   panel: on => { document.body.classList.toggle('panel', !!on); if (document.body.classList.contains('active')) resetIdle(); }, hostFS: setHostFS };
 const feedCard = $('feed-card');
 for (const evName of ['click', 'dblclick', 'mousedown', 'pointerdown']) {
@@ -1158,7 +1194,16 @@ $('fc-details').onclick = () => post('/feed/action?a=details');
 $('fc-next-ep').onclick = () => post('/feed/action?a=next_ep');
 $('fc-prev').onclick = () => post('/feed?to=prev');
 $('fc-next').onclick = () => post('/feed?to=next');
-$('fc-retry').onclick = () => post('/feed/action?a=retry');
+$('fc-retry').onclick = () => {
+  feedPlayErr = '';
+  feedLoadSub = '正在重新加载…';
+  if (feedData) feedData = Object.assign({}, feedData, {err: ''});
+  v.pause(); v.removeAttribute('src'); v.load();
+  cur = null;
+  show('error', false);
+  paintFeed();
+  post('/feed/action?a=retry');
+};
 document.addEventListener('wheel', e => {
   if (!feedMode || Math.abs(e.deltaY) < 20) return;
   const now = Date.now();
@@ -1178,7 +1223,9 @@ $('ftitle').addEventListener('mouseenter', e => {
 $('ftitle').addEventListener('mouseleave', () => { overBar = false; if (document.body.classList.contains('active')) resetIdle(); });
 
 // --- playback ---
-onV('play', () => { show('ended', false); syncPaused(); paintFeed(); if (document.body.classList.contains('active')) resetIdle(); });
+onV('play', () => { feedPlayErr = ''; show('ended', false); syncPaused(); paintFeed(); if (document.body.classList.contains('active')) resetIdle(); });
+onV('loadeddata', () => { paintFeed(); });
+onV('canplay', () => { paintFeed(); });
 onV('volumechange', () => { if (!MUTED) { store.set('volume', v.volume); store.set('muted', v.muted); } });
 onV('ratechange', () => { if (v.readyState && !hold.on) store.set('speed', v.playbackRate); });
 onV('loadedmetadata', () => {
@@ -1214,7 +1261,7 @@ function endScreen() {
   $('endtitle').textContent = hasNext() ? '第 ' + cur.ep + ' 集已播完' : '全剧终';
   show('ended', true);
 }
-onV('error', () => { if (v.getAttribute('src')) { unfreeze(); $('emsg').textContent = '视频无法解码，请重试'; show('error', true); } });
+onV('error', () => { if (v.getAttribute('src')) { unfreeze(); feedPlayErr = '视频无法解码或片源已失效，请重试'; $('emsg').textContent = '视频无法解码，请重试'; show('error', true); } });
 onV('dblclick', e => { e.preventDefault(); toggleFS(); });
 
 $('prev').onclick = () => step('prev');
