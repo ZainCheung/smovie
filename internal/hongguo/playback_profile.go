@@ -99,7 +99,7 @@ func signedFullMobileRequest(ctx context.Context, payload []byte, dev *device, n
 			return nil, errors.New("无法生成 SDK 请求摘要")
 		}
 	}
-	flags := binary.LittleEndian.AppendUint64(nil, 0x0504)
+	flags := make([]byte, 8)
 	proof := hashF13Profile(qh, bh[:], ts, true)
 	env := proto(sf(1, 1), sf(6, m5.EnvVersion), sf(7, os.Getpid()), sf(8, q.Get("channel")),
 		sf(12, fullMobileDeviceProof(dev)), sf(14, q.Get("version_name")), sf(15, 2114), sf(19, now.UnixMilli()))
@@ -177,7 +177,7 @@ func signedFullMobileRequest(ctx context.Context, payload []byte, dev *device, n
 }
 
 func fullMobileGorgon(query string, body []byte, ts uint32, nonce uint16) string {
-	flags := []byte{4, 5}
+	flags := []byte{0, 0}
 	qh, bh := md5.Sum([]byte(query)), md5.Sum(body)
 	data := join(qh[:4], bh[:4], make([]byte, 4), unhex("00030a04"), be32(ts))
 	key := []byte{0x4a, flags[0], 0x16, byte(nonce >> 8), 0x47, 0x6c, flags[1], byte(nonce)}
@@ -262,7 +262,7 @@ func signedSingleVideoModelRequest(ctx context.Context, vid string, dev *device,
 			return nil, errors.New("无法生成 SDK 请求摘要")
 		}
 	}
-	flags := binary.LittleEndian.AppendUint64(nil, 0x0504)
+	flags := make([]byte, 8)
 	proof := hashF13Profile(qh, bh[:], ts, true)
 	env := proto(sf(1, 1), sf(6, m5.EnvVersion), sf(7, os.Getpid()), sf(8, q.Get("channel")),
 		sf(12, fullMobileDeviceProof(dev)), sf(14, q.Get("version_name")), sf(15, 2114), sf(19, now.UnixMilli()))

@@ -54,6 +54,16 @@ func TestPlayback551Vectors(t *testing.T) {
 			}
 		}
 	}
+	const baseQuery = "aid=8662&device_id=7000000000000000001&iid=7000000000000000002&version_name=7.4.5.32&ts=1800000000"
+	body := []byte(`{"video_id":"123"}`)
+	fallback := playbackArgus(baseQuery, body, 1800000000, 7)
+	explicit := playbackArgus(baseQuery+"&device_type=25053RT47C", body, 1800000000, 7)
+	if explicit == fallback {
+		t.Fatal("Argus did not bind query device_type")
+	}
+	if same := playbackArgus(baseQuery+"&device_type=NX551J", body, 1800000000, 7); same == explicit {
+		t.Fatal("Argus did not distinguish device_type values")
+	}
 }
 
 func TestPlaybackModelRequestSignature(t *testing.T) {

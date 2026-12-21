@@ -194,7 +194,9 @@ func buildMobileMedusa(query string, body []byte, ts uint32, dev *device, nonce 
 	bh := signingBodyHash(body)
 	qh := sm3([]byte(query))
 	f13 := hashF13Profile(qh, bh[:], ts, true)
-	flags := unhex("4480000000000000")
+	// Zeroed device flags: non-zero risk bits (e.g. 44 80 / 04 05) cause
+	// upstream playback endpoints to answer with an empty HTTP 200 body.
+	flags := make([]byte, 8)
 	deviceToken := v5DeviceToken(nonce)
 	brand := "HONOR"
 	if pb.MobileChannel == "update_64" || pb.MobileDeviceType == pb.Register.DeviceModel {

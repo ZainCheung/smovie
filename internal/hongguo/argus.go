@@ -67,7 +67,7 @@ func playbackArgus(query string, body []byte, ts, nonce uint32) string {
 	bean.blob(16, []byte(q.Get("iid")))
 	bean.blob(20, []byte("none"))
 	bean.number(21, 738)
-	device.blob(1, []byte("NX551J"))
+	device.blob(1, []byte(firstNonEmpty(q.Get("device_type"), "NX551J")))
 	device.number(2, 8196)
 	device.number(4, 0x80e0d800)
 	bean.blob(23, device)

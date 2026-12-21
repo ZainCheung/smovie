@@ -14,3 +14,7 @@ require (
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )
+
+// Temporary replace carrying upstream PR #30 (zeroed device risk flags & x-medusa on playback)
+// until beilunyang/openhongguo releases v0.4.2.
+replace github.com/beilunyang/openhongguo => github.com/hoangnecon/openhongguo v0.4.2-0.20261216201726-730b6c37b0e1

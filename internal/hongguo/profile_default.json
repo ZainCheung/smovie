@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "profile_version": "2026.12.02-2",
+  "profile_version": "2026.12.21-1",
   "min_app_version": "0.1.16",
   "max_app_version": "",
-  "issued_at": "2026-12-02T09:00:00Z",
+  "issued_at": "2026-12-21T08:30:00Z",
   "playback": {
-    "route_order": ["v5_post", "v5_tab", "v5_full", "openhongguo"],
+    "route_order": ["v5_post", "v5_tab", "v5_full", "video_model_v5", "openhongguo"],
     "app_api_base": "https://api5-normal-sinfonlineb.fqnovel.com",
     "single_video_api": "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_model/v1/",
     "preload_video_api": "https://reading.snssdk.com/novel/player/multi_video_model/preload/v1",
@@ -32,10 +32,10 @@
       "sdk_version": "v04.10.03-ml-android",
       "sdk_code": 67764992,
       "env_version": "v04.10.03.04-bugfix",
-      "full_field21_status": 312,
-      "mobile_field21_status": 312,
-      "full_state_json": "{\"cmr\":16777216,\"cmr2\":16777216,\"vpn\":0,\"kd\":0,\"dyn\":\"\",\"do\":0,\"tk\":false}",
-      "mobile_state_json": "{\"cmr\":16777216,\"cmr2\":16777216,\"un_h\":11,\"vpn\":0,\"kd\":0,\"dyn\":\"\",\"do\":1,\"tk\":true}"
+      "full_field21_status": 369,
+      "mobile_field21_status": 369,
+      "full_state_json": "{\"cmr\":16777216,\"cmr2\":16777216,\"un_h\":2398682137,\"vpn\":0,\"sts\":27,\"kd\":0,\"fkd\":1963693275,\"pd\":1442983616,\"lp\":\"2|520830913092|521433182354|2078052786776|1081701896\",\"fl\":\"0|0|2523408538|2586339478|997724116|0|0|0|0|606600138\",\"dyn\":\"\",\"do\":0,\"tk\":true}",
+      "mobile_state_json": "{\"cmr\":16777216,\"cmr2\":16777216,\"un_h\":2398682137,\"vpn\":0,\"sts\":27,\"kd\":0,\"fkd\":1963693275,\"pd\":1442983616,\"lp\":\"2|520830913092|521433182354|2078052786776|1081701896\",\"fl\":\"0|0|2523408538|2586339478|997724116|0|0|0|0|606600138\",\"dyn\":\"\",\"do\":0,\"tk\":true}"
     },
     "register": {
       "version_code": 73932,
