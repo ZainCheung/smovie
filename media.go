@@ -46,6 +46,7 @@ func splitKey(key string) (vid string, px int) {
 // from any goroutine; err is set before done closes.
 type job struct {
 	done     chan struct{}
+	cancel   context.CancelFunc
 	err      error
 	phase    atomic.Value // string
 	received atomic.Int64
@@ -169,9 +170,11 @@ func (l *library) ensure(key string) *job {
 		}
 		delete(l.jobs, key)
 	}
-	j := &job{done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	j := &job{done: make(chan struct{}), cancel: cancel}
 	l.jobs[key] = j
 	if l.cached(key) {
+		cancel()
 		now := time.Now()
 		_ = os.Chtimes(l.path(key), now, now) // used again: pruned last
 		j.phase.Store("ready")
@@ -182,7 +185,6 @@ func (l *library) ensure(key string) *job {
 	go func() {
 		defer j.notify()
 		defer close(j.done)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		vid, px := splitKey(key)
 		part := l.partPath(key)
@@ -226,6 +228,13 @@ func (l *library) ensure(key string) *job {
 		if err != nil {
 			j.err = err
 			j.phase.Store("error")
+			if errors.Is(err, context.Canceled) {
+				l.mu.Lock()
+				if l.jobs[key] == j {
+					delete(l.jobs, key)
+				}
+				l.mu.Unlock()
+			}
 			_ = os.Remove(l.path(key)) // fails while a player has it open on Windows: the .part stays and marks it
 			if _, serr := os.Stat(l.path(key)); os.IsNotExist(serr) {
 				_ = os.Remove(part)
@@ -324,16 +333,47 @@ type episodeStatus struct {
 	Error  string `json:"error,omitempty"`
 }
 
-// invalidate discards a finished job and any broken cache file for key so the
-// next ensure performs a clean resolve and download.
-func (l *library) invalidate(key string) {
+// cancelOtherResolving aborts any in-flight resolve jobs for keys other than
+// keepKey so switching episodes immediately frees the serial playback gate.
+func (l *library) cancelOtherResolving(keepKey string) {
+	var cancels []context.CancelFunc
 	l.mu.Lock()
-	j := l.jobs[key]
-	if j != nil && j.Finished() {
-		delete(l.jobs, key)
+	for k, j := range l.jobs {
+		if k == keepKey || j == nil || j.Finished() || j.Phase() != "resolving" {
+			continue
+		}
+		delete(l.jobs, k)
+		if j.cancel != nil {
+			cancels = append(cancels, j.cancel)
+		}
 	}
 	l.mu.Unlock()
-	if j == nil || j.Finished() {
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// invalidate discards a finished or stuck resolving job and any broken cache
+// file for key so the next ensure performs a clean resolve and download.
+func (l *library) invalidate(key string) {
+	var cancel context.CancelFunc
+	removeFiles := false
+	l.mu.Lock()
+	j := l.jobs[key]
+	if j == nil {
+		removeFiles = true
+	} else if j.Finished() || j.Phase() == "resolving" {
+		delete(l.jobs, key)
+		if !j.Finished() {
+			cancel = j.cancel
+		}
+		removeFiles = true
+	}
+	l.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if removeFiles {
 		_ = os.Remove(l.path(key))
 		_ = os.Remove(l.partPath(key))
 	}

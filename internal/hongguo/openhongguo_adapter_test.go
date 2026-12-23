@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,5 +205,124 @@ func TestRemoteSignerConfigAndHeaderReplacement(t *testing.T) {
 	}
 	if req.Header.Get("x-medusa") != "remote-medusa" || req.Header.Get("x-gorgon") != "remote-gorgon" {
 		t.Fatalf("headers not replaced by remote signer: medusa=%q gorgon=%q", req.Header.Get("x-medusa"), req.Header.Get("x-gorgon"))
+	}
+}
+
+func TestRemoteSignerTimeoutFallsBackToBuiltinAndCoolsDown(t *testing.T) {
+	isolatePlaybackSession(t)
+	oldClient, oldSignerClient := httpClient, signerClient
+	oldTimeout, oldCooldown := remoteSignerTimeout, remoteSignerCooldown
+	t.Cleanup(func() {
+		httpClient = oldClient
+		signerClient = oldSignerClient
+		remoteSignerTimeout = oldTimeout
+		remoteSignerCooldown = oldCooldown
+	})
+
+	now := time.Unix(1800000000, 0)
+	routeClock = func() time.Time { return now }
+	remoteSignerTimeout = 60 * time.Millisecond
+	remoteSignerCooldown = 30 * time.Second
+
+	var signerCalls atomic.Int32
+	var hang atomic.Bool
+	hang.Store(true)
+	signerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signerCalls.Add(1)
+		if hang.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		_, _ = w.Write([]byte(`{"headers":{"X-Medusa":"recovered-remote-medusa","X-Gorgon":"recovered-gorgon","X-Khronos":"1800000000","X-Helios":"recovered-helios"}}`))
+	}))
+	defer signerSrv.Close()
+	signerClient = signerSrv.Client()
+
+	if err := SetSignerConfig(signerSrv.URL, "secret-token"); err != nil {
+		t.Fatalf("SetSignerConfig: %v", err)
+	}
+
+	var seenMedusa []string
+	playbackDevice = &device{DeviceID: "1234567890123456789", IID: "2345678901234567890", CDID: "synthetic"}
+	httpClient = &http.Client{Transport: signingTransport(func(req *http.Request) (*http.Response, error) {
+		seenMedusa = append(seenMedusa, req.Header.Get("x-medusa"))
+		return jsonResponse(`{"code":0,"data":{"1004":{"123":{"video_model":{"video_list":[{"codec_type":"h264","width":1920,"height":1080,"main_url":"https://example.fqnovelvod.com/ok.mp4"}]}}}}}`), nil
+	})}
+
+	// 1. Remote signer hangs: must time out within remoteSignerTimeout and fall
+	// back to built-in pure Go signature instead of failing with deadline exceeded.
+	t0 := time.Now()
+	info, err := ResolvePlay(context.Background(), "123", 0)
+	if err != nil || info.URL != "https://example.fqnovelvod.com/ok.mp4" {
+		t.Fatalf("expected fallback to built-in signature on signer timeout, got info=%+v err=%v", info, err)
+	}
+	if time.Since(t0) > time.Second {
+		t.Fatalf("fallback took too long: %s", time.Since(t0))
+	}
+	if signerCalls.Load() != 1 {
+		t.Fatalf("expected 1 remote signer attempt, got %d", signerCalls.Load())
+	}
+	if len(seenMedusa) != 1 || seenMedusa[0] == "" || seenMedusa[0] == "recovered-remote-medusa" {
+		t.Fatalf("expected built-in x-medusa header, got %v", seenMedusa)
+	}
+
+	// 2. During cooldown: remote signer is skipped immediately.
+	if _, err := ResolvePlay(context.Background(), "123", 0); err != nil {
+		t.Fatalf("second ResolvePlay during cooldown failed: %v", err)
+	}
+	if signerCalls.Load() != 1 {
+		t.Fatalf("remote signer should be skipped during cooldown, calls=%d", signerCalls.Load())
+	}
+
+	// 3. After cooldown expires and remote signer recovers: remote signature is used again.
+	hang.Store(false)
+	now = now.Add(31 * time.Second)
+	if _, err := ResolvePlay(context.Background(), "123", 0); err != nil {
+		t.Fatalf("ResolvePlay after cooldown failed: %v", err)
+	}
+	if signerCalls.Load() != 2 || seenMedusa[len(seenMedusa)-1] != "recovered-remote-medusa" {
+		t.Fatalf("expected remote signer recovery after cooldown: calls=%d medusa=%v", signerCalls.Load(), seenMedusa)
+	}
+}
+
+func TestOpenhongguoFallsBackToBuiltinWhenRemoteSignerUnavailable(t *testing.T) {
+	isolatePlaybackSession(t)
+	if err := SetSignerConfig("https://signer.example.test", "tok"); err != nil {
+		t.Fatalf("SetSignerConfig: %v", err)
+	}
+	var signerAttempts, modelCalls atomic.Int32
+	ohgMu.Lock()
+	ohgBackupEnabled = true
+	ohgClient = nil
+	ohgBuiltin = nil
+	ohgTransportOverride = funcSDKTransport(func(ctx context.Context, req *sdk.Request) (*sdk.Response, error) {
+		if strings.HasSuffix(req.URL, "/feature-hash") {
+			signerAttempts.Add(1)
+			return &sdk.Response{StatusCode: 503, Body: []byte(`{"error":"overloaded"}`)}, nil
+		}
+		if strings.Contains(req.URL, "/service/2/device_register/") {
+			return &sdk.Response{
+				StatusCode: 200,
+				Body:       []byte(`{"device_id_str":"9876543210123456789","install_id_str":"8765432109876543210"}`),
+				Cookies:    map[string]string{"ttreq": "1$mock", "install_id": "8765432109876543210"},
+			}, nil
+		}
+		modelCalls.Add(1)
+		return &sdk.Response{
+			StatusCode: 200,
+			Body:       []byte(`{"code":0,"data":{"1004":{"7700000000000000123":{"video_model":{"video_id":"v123","video_duration":60,"video_list":[{"codec_type":"h264","vwidth":1920,"vheight":1080,"main_url":"https://example.fqnovelvod.com/ohg-builtin.mp4"}]}}}}}`),
+		}, nil
+	})
+	ohgMu.Unlock()
+
+	info, err := resolvePlayViaOpenhongguo(context.Background(), "7700000000000000123", 0)
+	if err != nil {
+		t.Fatalf("expected openhongguo built-in fallback when signer unavailable, got %v", err)
+	}
+	if signerAttempts.Load() == 0 || modelCalls.Load() == 0 || info.URL != "https://example.fqnovelvod.com/ohg-builtin.mp4" {
+		t.Fatalf("unexpected fallback state: signerAttempts=%d modelCalls=%d info=%+v", signerAttempts.Load(), modelCalls.Load(), info)
 	}
 }

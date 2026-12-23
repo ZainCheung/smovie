@@ -17,6 +17,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -277,6 +278,28 @@ func signedJSON(ctx context.Context, api string, payload []byte) ([]byte, error)
 	return signedJSONWithDevice(ctx, api, payload, playback)
 }
 
+func isSingleAttemptTimeout(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func shouldFallbackRoute(ctx context.Context, err error) bool {
+	if errors.Is(err, errEmpty) {
+		return true
+	}
+	if isSingleAttemptTimeout(ctx, err) {
+		httpClient.CloseIdleConnections()
+		return true
+	}
+	return false
+}
+
 func routeInList(routes []string, name string) bool {
 	for _, r := range routes {
 		if r == name {
@@ -335,11 +358,13 @@ func signedJSONWithDevice(ctx context.Context, api string, payload []byte, playb
 			recordRouteSuccess("video_model_v5")
 			return body, nil
 		}
-		if !errors.Is(err, errEmpty) {
+		if !shouldFallbackRoute(ctx, err) {
 			return nil, err
 		}
 		dev.singleVideoModel = false
-		recordRouteEmpty("video_model_v5")
+		if errors.Is(err, errEmpty) {
+			recordRouteEmpty("video_model_v5")
+		}
 		activeRoutes = selectActiveRoutes(pb.RouteOrder)
 		if len(activeRoutes) > 0 {
 			firstRoute = activeRoutes[0]
@@ -398,16 +423,20 @@ func signedJSONWithDevice(ctx context.Context, api string, payload []byte, playb
 				}
 				return body, nil
 			}
-			if errors.Is(err, errEmpty) && tabVID != "" && allowTab {
-				// The model route may be unavailable while the registered identity
-				// still works on video_tab. Keep the deadline and exact episode.
+			if shouldFallbackRoute(ctx, err) && tabVID != "" && allowTab {
+				postWasEmpty := errors.Is(err, errEmpty)
+				// The model route may be unavailable or timed out while the
+				// registered identity still works on video_tab. Keep the
+				// deadline and exact episode.
 				if treq, terr := signedMobileTabRequestHost(ctx, tabVID, tabHost, dev, time.Now()); terr == nil {
 					body, err = doJSON(treq)
 					if err == nil {
 						dev.fullPlayback = false
 						// Same identity succeeded on video_tab: cool down v5_post so
 						// subsequent episodes go straight to the healthy route.
-						recordRouteEmpty("v5_post")
+						if postWasEmpty {
+							recordRouteEmpty("v5_post")
+						}
 						recordRouteSuccess("v5_tab")
 						return body, nil
 					}
@@ -422,12 +451,15 @@ func signedJSONWithDevice(ctx context.Context, api string, payload []byte, playb
 		if playback && errors.Is(err, errEmpty) {
 			playbackDevice = nil
 		}
-		if tabVID != "" && !fullProfile && allowFull && errors.Is(err, errEmpty) && attempt == 1 {
-			if allowPost {
-				recordRouteEmpty("v5_post")
-			}
-			if allowTab {
-				recordRouteEmpty("v5_tab")
+		canFallback := shouldFallbackRoute(ctx, err)
+		if tabVID != "" && !fullProfile && allowFull && canFallback && attempt == 1 {
+			if errors.Is(err, errEmpty) {
+				if allowPost {
+					recordRouteEmpty("v5_post")
+				}
+				if allowTab {
+					recordRouteEmpty("v5_tab")
+				}
 			}
 			var req *http.Request
 			req, err = signedFullMobileRequest(ctx, payload, dev, time.Now())
@@ -443,7 +475,7 @@ func signedJSONWithDevice(ctx context.Context, api string, payload []byte, playb
 			if errors.Is(err, errEmpty) {
 				recordRouteEmpty("v5_full")
 			}
-			if errors.Is(err, errEmpty) && allowSingle && !preferSingle {
+			if shouldFallbackRoute(ctx, err) && allowSingle && !preferSingle {
 				if sreq, serr := signedSingleVideoModelRequest(ctx, tabVID, dev, time.Now()); serr == nil {
 					if sbody, sdoErr := fullMobileJSON(sreq); sdoErr == nil {
 						dev.singleVideoModel = true
@@ -457,7 +489,7 @@ func signedJSONWithDevice(ctx context.Context, api string, payload []byte, playb
 			}
 			return body, err
 		}
-		if !errors.Is(err, errEmpty) || attempt == 1 {
+		if !canFallback || attempt == 1 {
 			if errors.Is(err, errEmpty) {
 				if fullProfile {
 					recordRouteEmpty("v5_full")
@@ -470,7 +502,7 @@ func signedJSONWithDevice(ctx context.Context, api string, payload []byte, playb
 					}
 				}
 			}
-			if errors.Is(err, errEmpty) && allowSingle && !preferSingle {
+			if canFallback && allowSingle && !preferSingle {
 				if sreq, serr := signedSingleVideoModelRequest(ctx, tabVID, dev, time.Now()); serr == nil {
 					if sbody, sdoErr := fullMobileJSON(sreq); sdoErr == nil {
 						dev.singleVideoModel = true
@@ -491,11 +523,13 @@ func signedJSONWithDevice(ctx context.Context, api string, payload []byte, playb
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
-		if dev, err = newDevice(ctx); err != nil {
-			return nil, err
-		}
-		if playback {
-			playbackDevice = dev
+		if errors.Is(err, errEmpty) {
+			if dev, err = newDevice(ctx); err != nil {
+				return nil, err
+			}
+			if playback {
+				playbackDevice = dev
+			}
 		}
 		// Switch host on retry without ever downgrading a V5 playback path to V3.
 		if tabVID != "" && pb.PreloadVideoAPI != "" && api == pb.PreloadVideoAPI && pb.MobileVideoAPI != "" && pb.MobileVideoAPI != api {
@@ -614,11 +648,11 @@ func resolvePlayOnce(ctx context.Context, vid string, maxPx int) (*PlayInfo, err
 	}
 	model, err := loadVideoModel(ctx, vid)
 	if err != nil {
-		if !ohgFirst && errors.Is(err, errEmpty) && ctx.Err() == nil && ohgAllowed {
+		if !ohgFirst && (errors.Is(err, errEmpty) || isSingleAttemptTimeout(ctx, err)) && ctx.Err() == nil && ohgAllowed {
 			if backup, backupErr := resolvePlayViaOpenhongguo(ctx, vid, maxPx); backupErr == nil {
 				recordRouteSuccess("openhongguo")
 				return backup, nil
-			} else {
+			} else if errors.Is(err, errEmpty) {
 				recordRouteEmpty("openhongguo")
 			}
 		}

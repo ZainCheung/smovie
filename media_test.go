@@ -363,3 +363,56 @@ func TestLibraryEnsureRecoversAfterCacheFileDeleted(t *testing.T) {
 		t.Fatalf("recovery failed: err=%v cached=%v resolves=%d", j2.err, l.cached("555"), resolves.Load())
 	}
 }
+
+func TestLibraryCancelOtherResolvingFreesStuckResolve(t *testing.T) {
+	old := resolvePlay
+	t.Cleanup(func() { resolvePlay = old })
+
+	payload := []byte("fresh-episode-bytes")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	oldStarted := make(chan struct{})
+	oldCanceled := make(chan struct{})
+	var oldCalls atomic.Int32
+	resolvePlay = func(ctx context.Context, vid string, px int) (*hongguo.PlayInfo, error) {
+		if vid == "111" && oldCalls.Add(1) == 1 {
+			close(oldStarted)
+			<-ctx.Done()
+			close(oldCanceled)
+			return nil, ctx.Err()
+		}
+		return &hongguo.PlayInfo{VID: vid, URL: srv.URL + "/" + vid + ".mp4", Quality: "1080P"}, nil
+	}
+
+	l := &library{dir: t.TempDir(), jobs: map[string]*job{}, quals: map[string][]int{}}
+	l.limit.Store(1 << 20)
+
+	jOld := l.ensure("111")
+	<-oldStarted
+
+	// Switching to episode 222 cancels the stuck resolving job for 111.
+	l.cancelOtherResolving("222")
+	select {
+	case <-oldCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stuck resolving job was not canceled on episode switch")
+	}
+	<-jOld.done
+
+	jNew := l.ensure("222")
+	<-jNew.done
+	if jNew.err != nil || !l.cached("222") {
+		t.Fatalf("new episode failed: err=%v cached=%v", jNew.err, l.cached("222"))
+	}
+
+	// Returning to episode 111 later starts a clean resolve instead of showing context canceled.
+	jRetryOld := l.ensure("111")
+	<-jRetryOld.done
+	if jRetryOld.err != nil || !l.cached("111") {
+		t.Fatalf("returning to canceled episode failed: err=%v cached=%v", jRetryOld.err, l.cached("111"))
+	}
+}

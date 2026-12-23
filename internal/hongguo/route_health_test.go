@@ -275,3 +275,46 @@ type ProfileWithSig struct {
 	raw []byte
 	sig []byte
 }
+
+type fakeTimeoutError struct{}
+
+func (fakeTimeoutError) Error() string   { return "i/o timeout" }
+func (fakeTimeoutError) Timeout() bool   { return true }
+func (fakeTimeoutError) Temporary() bool { return true }
+
+func TestSingleAttemptTimeoutFallsBackToNextRoute(t *testing.T) {
+	isolatePlaybackSession(t)
+	oldClient, oldRetry := httpClient, deviceRetry
+	t.Cleanup(func() { httpClient, deviceRetry = oldClient, oldRetry })
+	deviceRetry = time.Time{}
+
+	p := *currentProfile.Load()
+	p.raw.Playback.RouteOrder = []string{"v5_post", "v5_tab"}
+	p.routeSet = map[string]bool{"v5_post": true, "v5_tab": true}
+	currentProfile.Store(&p)
+
+	postCalls, tabCalls := 0, 0
+	httpClient = &http.Client{Transport: signingTransport(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/service/2/device_register/":
+			return jsonResponse(`{"device_id_str":"1234567890123456789","install_id_str":"2345678901234567890"}`), nil
+		case "/novel/player/multi_video_model/preload/v1", "/novel/player/multi_video_model/player/v1":
+			postCalls++
+			return nil, fakeTimeoutError{}
+		case "/reading/bookapi/video_tab/multi_video_model/v1/":
+			tabCalls++
+			return jsonResponse(`{"code":0,"data":{"video_model_data":{"123":{"video_model":{"video_list":[{"codec_type":"h264","width":1920,"height":1080,"main_url":"https://example.fqnovelvod.com/tab-fallback.mp4"}]}}}}}`), nil
+		default:
+			t.Fatalf("unexpected endpoint %s", req.URL.Path)
+			return nil, nil
+		}
+	})}
+
+	info, err := ResolvePlay(context.Background(), "123", 0)
+	if err != nil {
+		t.Fatalf("expected timeout fallback to v5_tab, got %v", err)
+	}
+	if postCalls != 1 || tabCalls != 1 || info.URL != "https://example.fqnovelvod.com/tab-fallback.mp4" {
+		t.Fatalf("unexpected fallback counts: post=%d tab=%d info=%+v", postCalls, tabCalls, info)
+	}
+}

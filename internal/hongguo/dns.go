@@ -32,7 +32,7 @@ var (
 	dnsCache = map[string]dnsEntry{}
 )
 
-var dohClient = &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: nil}}
+var dohClient = &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
 
 func publicIPv4(a netip.Addr) bool {
 	if !a.Is4() || a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsUnspecified() {
@@ -67,7 +67,7 @@ func resolveTrusted(ctx context.Context, host string) ([]netip.Addr, error) {
 		addrs []netip.Addr
 		err   error
 	}
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	// One channel per resolver, read in order of preference; for the site
 	// they share one, read as they answer.
@@ -143,7 +143,7 @@ func dohLookup(ctx context.Context, ep, host string) ([]netip.Addr, error) {
 	return addrs, nil
 }
 
-var plainDialer = &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+var plainDialer = &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 
 // directDial connects to a host through the addresses DoH gives, and to
 // an address, or a host DoH or those addresses fail, as usual.
@@ -152,7 +152,7 @@ func directDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if err == nil && net.ParseIP(host) == nil && host != "localhost" {
 		if addrs, err := resolveTrusted(ctx, host); err == nil {
 			for _, ip := range addrs[:min(len(addrs), 2)] {
-				d := &net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}
+				d := &net.Dialer{Timeout: 2500 * time.Millisecond, KeepAlive: 30 * time.Second}
 				if conn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port)); err == nil {
 					return conn, nil
 				}
@@ -166,12 +166,17 @@ func directDial(ctx context.Context, network, addr string) (net.Conn, error) {
 }
 
 func directTransport() *http.Transport {
+	return directTransportWithResponseTimeout(15 * time.Second)
+}
+
+func directTransportWithResponseTimeout(responseHeaderTimeout time.Duration) *http.Transport {
 	return &http.Transport{
-		DialContext:         directDial,
-		ForceAttemptHTTP2:   true,
-		TLSHandshakeTimeout: 8 * time.Second,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     90 * time.Second,
+		DialContext:           directDial,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
 	}
 }
 

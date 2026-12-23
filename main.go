@@ -562,6 +562,7 @@ func (a *app) playAt(index int, start float64) {
 		a.history = recordWatch(a.history, a.detail.Series, index, len(a.detail.VIDs))
 		saveHistory(append([]watched(nil), a.history...))
 	}
+	a.lib.cancelOtherResolving(key)
 	j := a.lib.ensure(key)
 	a.job = j
 	info := a.episode(index, start)

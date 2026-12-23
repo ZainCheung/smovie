@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/beilunyang/openhongguo/adapters/filestore"
 	"github.com/beilunyang/openhongguo/adapters/memstore"
@@ -38,6 +40,7 @@ type SignerConfig struct {
 var (
 	ohgMu          sync.Mutex
 	ohgClient      *sdk.Client
+	ohgBuiltin     *sdk.Client // fallback openhongguo client without remote SignerURL
 	ohgProfilePath string
 	ohgSignerURL   string
 	ohgSignerToken string
@@ -46,6 +49,30 @@ var (
 	ohgBackupEnabled = true
 	// ohgTransportOverride lets tests inject a mock sdk.Transport.
 	ohgTransportOverride sdk.Transport
+
+	// remoteSignerTimeout caps each remote /feature-hash call so a slow or
+	// unreachable external signer can never consume the 20s playback budget.
+	remoteSignerTimeout  = 4 * time.Second
+	remoteSignerCooldown = 30 * time.Second
+	signerCooldownUntil  time.Time
+
+	// signerClient uses the system proxy (unlike directTransport) because
+	// self-hosted signers frequently live outside China and benefit from the
+	// user's configured proxy/VPN instead of direct cross-border dialing.
+	signerClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   4 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: 4 * time.Second,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       60 * time.Second,
+		},
+	}
 )
 
 // SetOpenhongguoProfileFile sets where openhongguo persists its anonymous
@@ -56,6 +83,7 @@ func SetOpenhongguoProfileFile(path string) {
 	if ohgProfilePath != path {
 		ohgProfilePath = path
 		ohgClient = nil
+		ohgBuiltin = nil
 	}
 }
 
@@ -73,6 +101,7 @@ func SetSignerConfig(rawURL, token string) error {
 	ohgSignerURL = trimmed
 	ohgSignerToken = strings.TrimSpace(token)
 	ohgClient = nil
+	signerCooldownUntil = time.Time{}
 	ohgMu.Unlock()
 	return nil
 }
@@ -101,6 +130,29 @@ func validateSignerURL(raw string) error {
 func resetOpenhongguoClient() {
 	ohgMu.Lock()
 	ohgClient = nil
+	ohgBuiltin = nil
+	signerCooldownUntil = time.Time{}
+	ohgMu.Unlock()
+}
+
+func isRemoteSignerCoolingDown() bool {
+	now := routeClock()
+	ohgMu.Lock()
+	cooling := !signerCooldownUntil.IsZero() && now.Before(signerCooldownUntil)
+	ohgMu.Unlock()
+	return cooling
+}
+
+func markRemoteSignerFailed() {
+	now := routeClock()
+	ohgMu.Lock()
+	signerCooldownUntil = now.Add(remoteSignerCooldown)
+	ohgMu.Unlock()
+}
+
+func markRemoteSignerHealthy() {
+	ohgMu.Lock()
+	signerCooldownUntil = time.Time{}
 	ohgMu.Unlock()
 }
 
@@ -148,14 +200,23 @@ func (t *directSDKTransport) Do(ctx context.Context, req *sdk.Request) (*sdk.Res
 	if method == "" {
 		method = http.MethodGet
 	}
-	hreq, err := http.NewRequestWithContext(ctx, method, req.URL, bytes.NewReader(req.Body))
+	client := t.client
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if cfg := CurrentSignerConfig(); cfg.URL != "" && req.URL == cfg.URL+"/feature-hash" {
+		reqCtx, cancel = context.WithTimeout(ctx, remoteSignerTimeout)
+		defer cancel()
+		if client == nil {
+			client = signerClient
+		}
+	}
+	hreq, err := http.NewRequestWithContext(reqCtx, method, req.URL, bytes.NewReader(req.Body))
 	if err != nil {
 		return nil, err
 	}
 	for k, v := range req.Headers {
 		hreq.Header.Set(k, v)
 	}
-	client := t.client
 	if client == nil {
 		client = httpClient
 	}
@@ -201,12 +262,7 @@ func ohgGuestCookieAllowed(value string) bool {
 		strings.Contains(value, "ttreq=")
 }
 
-func getOpenhongguoClient() (*sdk.Client, error) {
-	ohgMu.Lock()
-	defer ohgMu.Unlock()
-	if ohgClient != nil {
-		return ohgClient, nil
-	}
+func newOpenhongguoClientLocked(useRemoteSigner bool) (*sdk.Client, error) {
 	var store sdk.ProfileStore
 	if ohgProfilePath != "" {
 		store = filestore.New(ohgProfilePath)
@@ -224,8 +280,10 @@ func getOpenhongguoClient() (*sdk.Client, error) {
 		ProfileStore:  store,
 		RetryAttempts: 2,
 		DeviceResets:  sdk.Int(1),
-		SignerURL:     ohgSignerURL,
-		SignerToken:   ohgSignerToken,
+	}
+	if useRemoteSigner {
+		opts.SignerURL = ohgSignerURL
+		opts.SignerToken = ohgSignerToken
 	}
 	if prof != nil {
 		if prof.raw.Playback.OpenhongguoAPIOrigin != "" {
@@ -235,7 +293,27 @@ func getOpenhongguoClient() (*sdk.Client, error) {
 			opts.RegisterOrigin = prof.raw.Playback.OpenhongguoRegOrigin
 		}
 	}
-	c, err := sdk.NewClient(opts)
+	return sdk.NewClient(opts)
+}
+
+func getOpenhongguoClient() (*sdk.Client, error) {
+	ohgMu.Lock()
+	defer ohgMu.Unlock()
+	if ohgSignerURL != "" && !signerCooldownUntil.IsZero() && routeClock().Before(signerCooldownUntil) {
+		if ohgBuiltin != nil {
+			return ohgBuiltin, nil
+		}
+		c, err := newOpenhongguoClientLocked(false)
+		if err != nil {
+			return nil, err
+		}
+		ohgBuiltin = c
+		return c, nil
+	}
+	if ohgClient != nil {
+		return ohgClient, nil
+	}
+	c, err := newOpenhongguoClientLocked(true)
 	if err != nil {
 		return nil, err
 	}
@@ -243,13 +321,33 @@ func getOpenhongguoClient() (*sdk.Client, error) {
 	return c, nil
 }
 
+func getOpenhongguoBuiltinClient() (*sdk.Client, error) {
+	ohgMu.Lock()
+	defer ohgMu.Unlock()
+	if ohgBuiltin != nil {
+		return ohgBuiltin, nil
+	}
+	c, err := newOpenhongguoClientLocked(false)
+	if err != nil {
+		return nil, err
+	}
+	ohgBuiltin = c
+	return c, nil
+}
+
 var remoteSignatureHeaders = []string{"x-gorgon", "x-medusa", "x-helios", "x-khronos", "x-argus", "x-ladon"}
 
 // applyRemoteSigner replaces signature headers on a built-in signed request
-// when the user configured an external openhongguo-signer endpoint.
+// when the user configured an external openhongguo-signer endpoint. It uses a
+// short independent timeout and gracefully falls back to the already-computed
+// built-in signature headers if the remote signer is slow or unreachable.
 func applyRemoteSigner(ctx context.Context, req *http.Request, body []byte) error {
 	cfg := CurrentSignerConfig()
 	if cfg.URL == "" || req == nil {
+		return nil
+	}
+	hasBuiltinSig := req.Header.Get("x-medusa") != "" || req.Header.Get("x-argus") != ""
+	if hasBuiltinSig && isRemoteSignerCoolingDown() {
 		return nil
 	}
 	var payload bytes.Buffer
@@ -262,8 +360,14 @@ func applyRemoteSigner(ctx context.Context, req *http.Request, body []byte) erro
 	if err := enc.Encode(in); err != nil {
 		return err
 	}
-	sreq, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL+"/feature-hash", &payload)
+	signerCtx, cancel := context.WithTimeout(ctx, remoteSignerTimeout)
+	defer cancel()
+	sreq, err := http.NewRequestWithContext(signerCtx, http.MethodPost, cfg.URL+"/feature-hash", &payload)
 	if err != nil {
+		if hasBuiltinSig {
+			markRemoteSignerFailed()
+			return nil
+		}
 		return fmt.Errorf("签名服务请求无效：%w", err)
 	}
 	sreq.Header.Set("Content-Type", "application/json")
@@ -271,19 +375,34 @@ func applyRemoteSigner(ctx context.Context, req *http.Request, body []byte) erro
 	if cfg.Token != "" {
 		sreq.Header.Set("X-Signer-Token", cfg.Token)
 	}
-	res, err := httpClient.Do(sreq)
+	res, err := signerClient.Do(sreq)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		markRemoteSignerFailed()
+		if hasBuiltinSig {
+			return nil
 		}
 		return fmt.Errorf("签名服务不可用：%w", err)
 	}
 	defer res.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		markRemoteSignerFailed()
+		if hasBuiltinSig {
+			return nil
+		}
 		return fmt.Errorf("读取签名服务响应失败：%w", err)
 	}
 	if res.StatusCode != http.StatusOK {
+		markRemoteSignerFailed()
+		if hasBuiltinSig {
+			return nil
+		}
 		var e struct {
 			Error string `json:"error"`
 		}
@@ -297,6 +416,10 @@ func applyRemoteSigner(ctx context.Context, req *http.Request, body []byte) erro
 		Headers map[string]string `json:"headers"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
+		markRemoteSignerFailed()
+		if hasBuiltinSig {
+			return nil
+		}
 		return errors.New("签名服务响应格式无效")
 	}
 	got := make(map[string]string, len(out.Headers))
@@ -304,8 +427,13 @@ func applyRemoteSigner(ctx context.Context, req *http.Request, body []byte) erro
 		got[strings.ToLower(k)] = v
 	}
 	if got["x-medusa"] == "" {
+		markRemoteSignerFailed()
+		if hasBuiltinSig {
+			return nil
+		}
 		return errors.New("签名服务未返回有效签名")
 	}
+	markRemoteSignerHealthy()
 	for _, h := range remoteSignatureHeaders {
 		req.Header.Del(h)
 	}
@@ -326,6 +454,12 @@ func resolvePlayViaOpenhongguo(ctx context.Context, vid string, maxPx int) (*Pla
 		return nil, err
 	}
 	pb, err := c.ResolvePlayback(ctx, vid, sdk.PlaybackOptions{})
+	if err != nil && !errors.Is(err, sdk.ErrDRMProtected) && ctx.Err() == nil && CurrentSignerConfig().URL != "" && errors.Is(err, sdk.ErrSignerUnavailable) {
+		markRemoteSignerFailed()
+		if bc, berr := getOpenhongguoBuiltinClient(); berr == nil {
+			pb, err = bc.ResolvePlayback(ctx, vid, sdk.PlaybackOptions{})
+		}
+	}
 	if err != nil && !errors.Is(err, sdk.ErrDRMProtected) {
 		return nil, err
 	}
