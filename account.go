@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,7 +25,17 @@ var (
 	postAccountDanmaku   = hongguo.PostDanmaku
 	qrPollInterval       = 2 * time.Second
 	accountClock         = time.Now
+	accountRunOnUI       = func(a *app, fn func()) { a.runOnUI(fn) }
 )
+
+// playerAuthError wraps errPlayerAuthRequired for errors.Is checks while
+// exposing only clean Chinese user-facing text via Error().
+type playerAuthError struct {
+	msg string
+}
+
+func (e playerAuthError) Error() string { return e.msg }
+func (e playerAuthError) Unwrap() error { return errPlayerAuthRequired }
 
 const qrMaxTransientErrors = 3
 
@@ -99,6 +108,37 @@ func clearAccount() error {
 	accountFileMu.Lock()
 	defer accountFileMu.Unlock()
 	err := os.Remove(accountFilePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// clearAccountIfCookie removes account.json only if its persisted cookie still
+// matches expiredCookie, preventing a stale expiry handler from deleting a
+// freshly signed-in session written concurrently.
+func clearAccountIfCookie(expiredCookie string) error {
+	target := strings.TrimSpace(expiredCookie)
+	if target == "" {
+		return nil
+	}
+	accountFileMu.Lock()
+	defer accountFileMu.Unlock()
+	p := accountFilePath()
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var cur hongguo.AccountSession
+	if err := json.Unmarshal(data, &cur); err == nil {
+		if c := strings.TrimSpace(cur.Cookie); c != "" && c != target {
+			return nil
+		}
+	}
+	err = os.Remove(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -182,7 +222,7 @@ func (a *app) restoreAccount() {
 			_ = enrichFn(enrichCtx, verified)
 			enrichCancel()
 		}
-		a.runOnUI(func() {
+		accountRunOnUI(a, func() {
 			if a.accountGen != gen {
 				return
 			}
@@ -203,15 +243,16 @@ func (a *app) handleAccountExpired(expiredCookie string) {
 	}
 	a.accountMu.Unlock()
 	if cleared {
-		_ = clearAccount()
+		_ = clearAccountIfCookie(expiredCookie)
 	}
-	a.runOnUI(func() {
-		if !cleared && (a.account == nil || a.account.Cookie != expiredCookie) {
-			return
-		}
+	accountRunOnUI(a, func() {
 		if a.account != nil && a.account.Cookie != expiredCookie {
 			return
 		}
+		if !cleared && a.account == nil {
+			return
+		}
+		_ = clearAccountIfCookie(expiredCookie)
 		a.accountGen++
 		a.setAccountSession(nil)
 		a.pendingToast = "红果账号登录已过期，请重新扫码登录"
@@ -221,7 +262,7 @@ func (a *app) handleAccountExpired(expiredCookie string) {
 // openLoginFromPlayer is invoked from mediaServer when the player requests
 // login. Full-screen playback is exited first so the native dialog is visible.
 func (a *app) openLoginFromPlayer() {
-	a.runOnUI(func() {
+	accountRunOnUI(a, func() {
 		if a.playerFull {
 			a.setPlayerFull(false)
 		} else {
@@ -235,7 +276,7 @@ func (a *app) openLoginFromPlayer() {
 func (a *app) postDanmakuFromPlayer(ctx context.Context, req playerDanmakuPost) (hongguo.Danmaku, string, error) {
 	snap := a.currentAccountSnapshot()
 	if snap == nil || strings.TrimSpace(snap.Cookie) == "" {
-		return hongguo.Danmaku{}, "", fmt.Errorf("%w: %s", errPlayerAuthRequired, hongguo.ErrAccountNotSignedIn.Error())
+		return hongguo.Danmaku{}, "", playerAuthError{msg: hongguo.ErrAccountNotSignedIn.Error()}
 	}
 	res, err := postAccountDanmaku(ctx, snap.Cookie, hongguo.PostDanmakuRequest{
 		SeriesID:   req.SeriesID,
@@ -247,7 +288,7 @@ func (a *app) postDanmakuFromPlayer(ctx context.Context, req playerDanmakuPost) 
 	if err != nil {
 		if errors.Is(err, hongguo.ErrAccountExpired) {
 			a.handleAccountExpired(snap.Cookie)
-			return hongguo.Danmaku{}, "", fmt.Errorf("%w: %s", errPlayerAuthRequired, hongguo.ErrAccountExpired.Error())
+			return hongguo.Danmaku{}, "", playerAuthError{msg: hongguo.ErrAccountExpired.Error()}
 		}
 		msg := hongguo.RedactAccountError(err)
 		if msg == "" {
@@ -337,7 +378,7 @@ func (a *app) refreshQRCode() {
 			if msg == "" {
 				msg = "获取登录二维码失败，请重试"
 			}
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}
@@ -347,7 +388,7 @@ func (a *app) refreshQRCode() {
 			return
 		}
 		if ch == nil || len(ch.PNGData) == 0 {
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}
@@ -358,7 +399,7 @@ func (a *app) refreshQRCode() {
 		}
 		bmp, err := ui.DecodeBitmap(ch.PNGData)
 		if err != nil {
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}
@@ -369,9 +410,11 @@ func (a *app) refreshQRCode() {
 		}
 		bmp.Pixelated()
 
-		accepted := false
-		a.runOnUI(func() {
-			if gen != a.loginGen || !a.accountDialogOpen {
+		// Start polling from inside the UI callback because Window.Update is
+		// asynchronous: only after UI state accepts this generation do we spawn
+		// the polling goroutine.
+		accountRunOnUI(a, func() {
+			if gen != a.loginGen || !a.accountDialogOpen || ctx.Err() != nil {
 				return
 			}
 			a.releaseQRBitmap()
@@ -380,13 +423,8 @@ func (a *app) refreshQRCode() {
 			a.qrLoading = false
 			a.qrStatus = hongguo.QRStatusPending
 			a.qrErr = ""
-			accepted = true
+			go a.pollQRCodeLoop(ctx, gen, ch, pollFn, interval)
 		})
-		if !accepted {
-			return
-		}
-
-		a.pollQRCodeLoop(ctx, gen, ch, pollFn, interval)
 	}()
 }
 
@@ -424,7 +462,7 @@ func (a *app) pollQRCodeLoop(
 			if msg == "" {
 				msg = "登录状态轮询失败，请重试"
 			}
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}
@@ -440,7 +478,7 @@ func (a *app) pollQRCodeLoop(
 
 		switch res.Status {
 		case hongguo.QRStatusPending:
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}
@@ -448,7 +486,7 @@ func (a *app) pollQRCodeLoop(
 			})
 			timer.Reset(interval)
 		case hongguo.QRStatusScanned:
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}
@@ -456,7 +494,7 @@ func (a *app) pollQRCodeLoop(
 			})
 			timer.Reset(interval)
 		case hongguo.QRStatusExpired:
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}
@@ -465,7 +503,7 @@ func (a *app) pollQRCodeLoop(
 			return
 		case hongguo.QRStatusConfirmed:
 			if res.Session == nil || strings.TrimSpace(res.Session.Cookie) == "" {
-				a.runOnUI(func() {
+				accountRunOnUI(a, func() {
 					if gen != a.loginGen || !a.accountDialogOpen {
 						return
 					}
@@ -477,7 +515,7 @@ func (a *app) pollQRCodeLoop(
 			if strings.TrimSpace(sess.Nickname) == "" {
 				sess.Nickname = "红果用户"
 			}
-			a.runOnUI(func() {
+			accountRunOnUI(a, func() {
 				if gen != a.loginGen || !a.accountDialogOpen {
 					return
 				}

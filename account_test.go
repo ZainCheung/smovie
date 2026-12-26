@@ -51,6 +51,7 @@ func saveAccountHooks(t *testing.T) {
 	oldPost := postAccountDanmaku
 	oldInterval := qrPollInterval
 	oldClock := accountClock
+	oldRunOnUI := accountRunOnUI
 	oldConfig := configOverride
 	t.Cleanup(func() {
 		startQRLogin = oldStart
@@ -60,6 +61,7 @@ func saveAccountHooks(t *testing.T) {
 		postAccountDanmaku = oldPost
 		qrPollInterval = oldInterval
 		accountClock = oldClock
+		accountRunOnUI = oldRunOnUI
 		configOverride = oldConfig
 	})
 }
@@ -730,10 +732,13 @@ func TestPostDanmakuFromPlayerAuthSuccessExpiredAndConcurrency(t *testing.T) {
 		return res, body
 	}
 
-	// 1. Not signed in -> 401 AUTH_REQUIRED.
+	// 1. Not signed in -> 401 AUTH_REQUIRED with clean Chinese message (no internal prefix).
 	res, body := postReq("未登录测试")
 	if res.StatusCode != http.StatusUnauthorized || body["code"] != "AUTH_REQUIRED" {
 		t.Fatalf("signed-out post: status=%d body=%+v", res.StatusCode, body)
+	}
+	if errMsg, _ := body["error"].(string); errMsg != hongguo.ErrAccountNotSignedIn.Error() || strings.Contains(errMsg, "player auth required") {
+		t.Fatalf("signed-out error leaked internal prefix: %q", errMsg)
 	}
 
 	// 2. Signed in -> success + concurrent status reads without data race.
@@ -802,6 +807,9 @@ func TestPostDanmakuFromPlayerAuthSuccessExpiredAndConcurrency(t *testing.T) {
 	if res.StatusCode != http.StatusUnauthorized || body["code"] != "AUTH_REQUIRED" {
 		t.Fatalf("expired post: status=%d body=%+v", res.StatusCode, body)
 	}
+	if errMsg, _ := body["error"].(string); errMsg != hongguo.ErrAccountExpired.Error() || strings.Contains(errMsg, "player auth required") {
+		t.Fatalf("expired error leaked internal prefix: %q", errMsg)
+	}
 	if a.playerAccountStatus().SignedIn {
 		t.Fatal("expected snapshot cleared immediately on ErrAccountExpired")
 	}
@@ -818,4 +826,126 @@ func TestPostDanmakuFromPlayerAuthSuccessExpiredAndConcurrency(t *testing.T) {
 		}
 		return false
 	}, "player notified of auto-logout on ErrAccountExpired")
+}
+
+// TestRefreshQRCodeAsyncUIDispatchStartsPolling verifies that when Window.Update
+// dispatches asynchronously (as in a real MyGo window), refreshQRCode still
+// starts pollQRCodeLoop without data races and completes QR confirmation.
+func TestRefreshQRCodeAsyncUIDispatchStartsPolling(t *testing.T) {
+	saveAccountHooks(t)
+	configOverride = t.TempDir()
+	qrPollInterval = 15 * time.Millisecond
+
+	pngData := makeTestQRPNG(t)
+	uiQueue := make(chan func(), 32)
+	uiDone := make(chan struct{})
+	go func() {
+		defer close(uiDone)
+		for fn := range uiQueue {
+			// Delay slightly to guarantee refreshQRCode's goroutine returns
+			// before the UI callback runs, matching real asynchronous postMain.
+			time.Sleep(15 * time.Millisecond)
+			fn()
+		}
+	}()
+	t.Cleanup(func() {
+		close(uiQueue)
+		<-uiDone
+	})
+
+	accountRunOnUI = func(a *app, fn func()) {
+		uiQueue <- func() {
+			a.uiTestMu.Lock()
+			defer a.uiTestMu.Unlock()
+			fn()
+		}
+	}
+
+	var pollCalls atomic.Int32
+	startQRLogin = func(ctx context.Context) (*hongguo.QRLoginChallenge, error) {
+		return &hongguo.QRLoginChallenge{
+			Token:     "async-tok-1",
+			PNGData:   pngData,
+			ExpiresAt: time.Now().Add(2 * time.Minute),
+		}, nil
+	}
+	pollQRLogin = func(ctx context.Context, ch *hongguo.QRLoginChallenge) (*hongguo.QRPollResult, error) {
+		if pollCalls.Add(1) == 1 {
+			return &hongguo.QRPollResult{Status: hongguo.QRStatusScanned}, nil
+		}
+		return &hongguo.QRPollResult{
+			Status: hongguo.QRStatusConfirmed,
+			Session: &hongguo.AccountSession{
+				Cookie:   "sessionid=async_confirmed",
+				UserID:   "66778899",
+				Nickname: "异步主线程用户",
+			},
+		}, nil
+	}
+
+	a := newApp()
+	a.uiTestMu.Lock()
+	a.openAccountDialog()
+	a.uiTestMu.Unlock()
+
+	waitForCondition(t, 3*time.Second, func() bool {
+		st := a.playerAccountStatus()
+		return st.SignedIn && st.Nickname == "异步主线程用户"
+	}, "async UI dispatch starts polling and confirms login")
+
+	if pollCalls.Load() < 2 {
+		t.Fatalf("expected polling to run at least twice, got %d", pollCalls.Load())
+	}
+	if persisted := loadAccount(); persisted == nil || persisted.Cookie != "sessionid=async_confirmed" {
+		t.Fatalf("expected async confirmed account persisted, got %+v", persisted)
+	}
+	a.uiTestMu.Lock()
+	open := a.accountDialogOpen
+	a.uiTestMu.Unlock()
+	if open {
+		t.Fatal("expected account dialog closed after async confirmation")
+	}
+}
+
+// TestClearAccountIfCookiePreservesNewerSession verifies that a stale expiry
+// handler never deletes an account.json overwritten by a fresh sign-in.
+func TestClearAccountIfCookiePreservesNewerSession(t *testing.T) {
+	saveAccountHooks(t)
+	configOverride = t.TempDir()
+
+	fresh := &hongguo.AccountSession{
+		Cookie:   "sessionid=fresh_session",
+		UserID:   "200001",
+		Nickname: "新登录账号",
+	}
+	if err := saveAccount(fresh); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale expiry for an older cookie must NOT delete fresh account.json.
+	if err := clearAccountIfCookie("sessionid=old_expired_session"); err != nil {
+		t.Fatalf("clearAccountIfCookie mismatch: %v", err)
+	}
+	if got := loadAccount(); got == nil || got.Cookie != fresh.Cookie {
+		t.Fatalf("fresh session was unexpectedly removed: %+v", got)
+	}
+
+	// Also verify handleAccountExpired leaves fresh session intact in memory and on disk.
+	a := newApp()
+	a.setAccountSession(fresh)
+	a.handleAccountExpired("sessionid=old_expired_session")
+	if st := a.playerAccountStatus(); !st.SignedIn || st.Nickname != "新登录账号" {
+		t.Fatalf("handleAccountExpired disturbed fresh session: %+v", st)
+	}
+	if got := loadAccount(); got == nil || got.Cookie != fresh.Cookie {
+		t.Fatalf("handleAccountExpired deleted fresh account.json: %+v", got)
+	}
+
+	// Matching cookie is removed cleanly.
+	if err := clearAccountIfCookie(fresh.Cookie); err != nil {
+		t.Fatalf("clearAccountIfCookie match: %v", err)
+	}
+	if got := loadAccount(); got != nil {
+		t.Fatalf("expected matching cookie removed, got %+v", got)
+	}
 }
