@@ -497,7 +497,11 @@ func (a *app) applyReservationRelease(idx int, detail *hongguo.Detail, at time.T
 			fmt.Sprintf("《%s》现已开播，点击立即观看", r.Series.Title),
 		)
 	}
-	return *r
+	res := *r
+	if detail != nil && detail.AlbumID != "" {
+		a.refreshAlbumSeasons(detail.AlbumID, detail.Series)
+	}
+	return res
 }
 
 // applyReservationProbeMeta merges discovered schedule metadata into a waiting
@@ -659,13 +663,66 @@ func (a *app) syncReservationsFromSeasons(seasons []hongguo.Season) {
 	if len(a.reservations) == 0 || len(seasons) == 0 {
 		return
 	}
+	now := reservationClock()
 	changed := false
 	for _, se := range seasons {
+		live := !isSeasonUpcoming(se) && isPlayableSeries(se.Series)
 		idx := a.reservationIndex(se.ID)
+		if idx < 0 && live {
+			for i, cand := range a.reservations {
+				if !cand.Released && hongguo.IsSeriesTitleMatch(se.Title, cand.Series.Title) {
+					idx = i
+					break
+				}
+			}
+		}
 		if idx < 0 || a.reservations[idx].Released {
 			continue
 		}
 		r := &a.reservations[idx]
+		if live {
+			oldID := r.Series.ID
+			if se.ID != "" && se.ID != oldID {
+				for j := len(a.reservations) - 1; j >= 0; j-- {
+					if j != idx && a.reservations[j].Series.ID == se.ID {
+						a.reservations = append(a.reservations[:j:j], a.reservations[j+1:]...)
+						if j < idx {
+							idx--
+						}
+					}
+				}
+				r = &a.reservations[idx]
+				r.Series.ID = se.ID
+			}
+			r.Released = true
+			r.ReleasedAt = now
+			r.Seen = false
+			if se.Title != "" {
+				r.Series.Title = se.Title
+			}
+			if se.Cover != "" {
+				r.Series.Cover = se.Cover
+			}
+			if se.Intro != "" {
+				r.Series.Intro = se.Intro
+			}
+			if se.EpisodeCount > 0 {
+				r.Series.EpisodeCount = se.EpisodeCount
+			}
+			if se.EpisodeLabel != "" {
+				r.Series.EpisodeLabel = se.EpisodeLabel
+			}
+			if !r.Notified {
+				r.Notified = true
+				sendDesktopNotification(
+					reserveNotifyPrefix+r.Series.ID,
+					"预约的剧集已上线",
+					fmt.Sprintf("《%s》现已开播，点击立即观看", r.Series.Title),
+				)
+			}
+			changed = true
+			continue
+		}
 		if se.ReleaseNote != "" && se.ReleaseNote != r.ReleaseNote {
 			r.ReleaseNote = se.ReleaseNote
 			changed = true

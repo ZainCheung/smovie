@@ -13,9 +13,11 @@ import (
 // loaded is a value the watch page loads from the site, once, or again
 // after it failed and is asked again.
 type loaded[T any] struct {
-	value   *T
-	err     error
-	loading bool
+	value       *T
+	err         error
+	loading     bool
+	fetchedAt   time.Time
+	attemptedAt time.Time
 }
 
 // seriesInfo returns what the site tells of a series beyond its episodes,

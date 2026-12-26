@@ -19,41 +19,218 @@ import (
 // and the collections the user follows: My List shows them with their
 // seasons, and tells when a new one comes out.
 
+// Replaceable hooks for tests.
+var (
+	fetchSeasonsProgress = hongguo.SeasonsProgress
+	seasonsClock         = time.Now
+)
+
+const (
+	seasonsTTL           = 15 * time.Minute
+	seasonsRetryCooldown = 30 * time.Second
+)
+
 // seasonsOf returns the seasons of album, of which seed is one, starting
 // to load them: those found before show at once, from the disk, while
-// they are looked for again, once a launch.
+// refreshing when stale, previously failed, or missing the currently playing
+// live season.
 func (a *app) seasonsOf(album string, seed hongguo.Series) *loaded[[]hongguo.Season] {
 	l, ok := a.seasons[album]
 	if !ok {
 		l = &loaded[[]hongguo.Season]{}
 		if v, ok := a.seasonCache()[album]; ok && len(v) > 0 {
-			l.value = &v
+			cp := append([]hongguo.Season(nil), v...)
+			l.value = &cp
 		}
 		a.seasons[album] = l
+	}
+	needRefresh := !ok || a.shouldRefreshSeasons(l, seed)
+	if l.value != nil && isPlayableSeries(seed) {
+		if reconciled, changed := reconcileSeasonsWithLiveSeed(*l.value, seed); changed {
+			l.value = &reconciled
+			if !l.loading && (l.attemptedAt.IsZero() || seasonsClock().Sub(l.attemptedAt) >= seasonsRetryCooldown) {
+				needRefresh = true
+			}
+		}
+	}
+	if needRefresh && !l.loading {
 		a.loadSeasons(album, seed, l)
 	}
 	return l
 }
 
+func isPlayableSeries(s hongguo.Series) bool {
+	return s.ID != "" && (s.EpisodeCount > 0 || s.EpisodeLabel != "")
+}
+
+func hasPlayableSeason(list []hongguo.Season, id string) bool {
+	for _, s := range list {
+		if s.ID == id && !isSeasonUpcoming(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func countPlayableSeasons(list []hongguo.Season) int {
+	n := 0
+	for _, s := range list {
+		if !isSeasonUpcoming(s) {
+			n++
+		}
+	}
+	return n
+}
+
+// shouldRefreshSeasons decides whether a cached album season list should be
+// refreshed in the background. Hand-populated test fixtures with zero
+// timestamps are left untouched unless the active live seed is missing/upcoming.
+func (a *app) shouldRefreshSeasons(l *loaded[[]hongguo.Season], seed hongguo.Series) bool {
+	if l == nil || l.loading {
+		return false
+	}
+	now := seasonsClock()
+	if !l.attemptedAt.IsZero() && now.Sub(l.attemptedAt) < seasonsRetryCooldown {
+		return false
+	}
+	if isPlayableSeries(seed) {
+		if l.value == nil || !hasPlayableSeason(*l.value, seed.ID) {
+			return true
+		}
+	}
+	if !l.fetchedAt.IsZero() && now.Sub(l.fetchedAt) >= seasonsTTL {
+		return true
+	}
+	if !l.attemptedAt.IsZero() && l.fetchedAt.IsZero() {
+		return true
+	}
+	return false
+}
+
+// reconcileSeasonsWithLiveSeed upgrades a stale upcoming placeholder entry in
+// list when seed is already a live playable season of the same collection
+// (including when Hongguo retired the placeholder ID and published under a new ID).
+func reconcileSeasonsWithLiveSeed(list []hongguo.Season, seed hongguo.Series) ([]hongguo.Season, bool) {
+	if len(list) == 0 || !isPlayableSeries(seed) {
+		return list, false
+	}
+	matchIdx := -1
+	for i, s := range list {
+		if s.ID == seed.ID {
+			if !isSeasonUpcoming(s) {
+				return list, false
+			}
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 && seed.Title != "" {
+		for i, s := range list {
+			if isSeasonUpcoming(s) && hongguo.IsSeriesTitleMatch(s.Title, seed.Title) {
+				matchIdx = i
+				break
+			}
+		}
+	}
+	if matchIdx < 0 {
+		return list, false
+	}
+	out := append([]hongguo.Season(nil), list...)
+	s := out[matchIdx]
+	s.ID = seed.ID
+	if seed.Title != "" {
+		s.Title = seed.Title
+	}
+	if seed.Cover != "" {
+		s.Cover = seed.Cover
+	}
+	if seed.Intro != "" {
+		s.Intro = seed.Intro
+	}
+	if seed.EpisodeCount > 0 {
+		s.EpisodeCount = seed.EpisodeCount
+	}
+	if seed.EpisodeLabel != "" {
+		s.EpisodeLabel = seed.EpisodeLabel
+	}
+	s.Upcoming = false
+	s.ReleaseNote = ""
+	s.ReserveHeat = ""
+	out[matchIdx] = s
+	return out, true
+}
+
+func shouldAcceptSeasons(old, next []hongguo.Season, seed hongguo.Series) bool {
+	if len(next) == 0 {
+		return false
+	}
+	if len(old) == 0 || len(next) >= len(old) {
+		return true
+	}
+	if countPlayableSeasons(next) > countPlayableSeasons(old) {
+		return true
+	}
+	if isPlayableSeries(seed) && !hasPlayableSeason(old, seed.ID) && hasPlayableSeason(next, seed.ID) {
+		return true
+	}
+	return false
+}
+
+// refreshAlbumSeasons forces a background refresh for album when a reservation
+// flips to released (possibly under a brand-new live series ID).
+func (a *app) refreshAlbumSeasons(album string, seed hongguo.Series) {
+	if album == "" {
+		return
+	}
+	l, ok := a.seasons[album]
+	if !ok {
+		_, hasDisk := a.seasonCache()[album]
+		if !hasDisk && a.followIndex(album) < 0 {
+			return
+		}
+		l = &loaded[[]hongguo.Season]{}
+		if v, exists := a.seasonCache()[album]; exists && len(v) > 0 {
+			cp := append([]hongguo.Season(nil), v...)
+			l.value = &cp
+		}
+		a.seasons[album] = l
+	}
+	if l.value != nil && isPlayableSeries(seed) {
+		if reconciled, changed := reconcileSeasonsWithLiveSeed(*l.value, seed); changed {
+			l.value = &reconciled
+		}
+	}
+	if !l.loading {
+		a.loadSeasons(album, seed, l)
+	}
+}
+
 func (a *app) loadSeasons(album string, seed hongguo.Series, l *loaded[[]hongguo.Season]) {
 	l.loading, l.err = true, nil
-	// A partial or failed look leaves a longer list known before.
-	known := 0
+	l.attemptedAt = seasonsClock()
+	// A partial or failed look leaves a fuller list known before.
+	var prev []hongguo.Season
 	if l.value != nil {
-		known = len(*l.value)
+		prev = append([]hongguo.Season(nil), (*l.value)...)
 	}
-	show := func(v []hongguo.Season) {
-		if len(v) >= known {
-			l.value = &v
+	show := func(v []hongguo.Season) bool {
+		if isPlayableSeries(seed) {
+			v, _ = reconcileSeasonsWithLiveSeed(v, seed)
 		}
+		if !shouldAcceptSeasons(prev, v, seed) {
+			return false
+		}
+		cp := append([]hongguo.Season(nil), v...)
+		l.value = &cp
+		return true
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		v, err := hongguo.SeasonsProgress(ctx, seed, album, func(part []hongguo.Season) {
-			a.win.Update(func() { show(part) })
+		v, err := fetchSeasonsProgress(ctx, seed, album, func(part []hongguo.Season) {
+			a.runOnUI(func() { show(part) })
 		})
-		a.win.Update(func() {
+		a.runOnUI(func() {
 			l.loading = false
 			if err != nil {
 				if l.value == nil {
@@ -61,10 +238,10 @@ func (a *app) loadSeasons(album string, seed hongguo.Series, l *loaded[[]hongguo
 				}
 				return
 			}
-			show(v)
-			if len(v) >= known {
-				a.cacheSeasons(album, v)
-				a.seasonsLoaded(album, v)
+			l.fetchedAt = seasonsClock()
+			if show(v) && l.value != nil {
+				a.cacheSeasons(album, *l.value)
+				a.seasonsLoaded(album, *l.value)
 			}
 		})
 	}()
@@ -129,11 +306,13 @@ func (a *app) seasonCache() map[string][]hongguo.Season {
 var (
 	seasonCacheMu  sync.Mutex
 	seasonCacheGen int
+	seasonCacheWG  sync.WaitGroup
 )
 
 const seasonCacheMax = 200 // collections
 
 func (a *app) cacheSeasons(album string, v []hongguo.Season) {
+	p := seasonCachePath()
 	m := a.seasonCache()
 	if len(m) >= seasonCacheMax {
 		for k := range m { // any: the cache only saves time
@@ -150,13 +329,14 @@ func (a *app) cacheSeasons(album string, v []hongguo.Season) {
 	seasonCacheGen++
 	gen := seasonCacheGen
 	seasonCacheMu.Unlock()
+	seasonCacheWG.Add(1)
 	go func() {
+		defer seasonCacheWG.Done()
 		seasonCacheMu.Lock()
 		defer seasonCacheMu.Unlock()
 		if gen != seasonCacheGen {
 			return // a newer write follows
 		}
-		p := seasonCachePath()
 		_ = os.MkdirAll(filepath.Dir(p), 0o755)
 		if os.WriteFile(p+".tmp", data, 0o644) == nil {
 			_ = os.Rename(p+".tmp", p)
@@ -336,16 +516,20 @@ func loadAlbums() []followed {
 var (
 	albumsMu  sync.Mutex
 	albumsGen int
+	albumsWG  sync.WaitGroup
 )
 
 // saveAlbums writes the collections on another goroutine; call on the main
 // thread with a copy the caller no longer changes.
 func saveAlbums(list []followed) {
+	p := albumsPath()
 	albumsMu.Lock()
 	albumsGen++
 	gen := albumsGen
 	albumsMu.Unlock()
+	albumsWG.Add(1)
 	go func() {
+		defer albumsWG.Done()
 		data, err := json.MarshalIndent(list, "", "  ")
 		if err != nil {
 			return
@@ -355,7 +539,6 @@ func saveAlbums(list []followed) {
 		if gen != albumsGen {
 			return
 		}
-		p := albumsPath()
 		_ = os.MkdirAll(filepath.Dir(p), 0o755)
 		if os.WriteFile(p+".tmp", data, 0o644) == nil {
 			_ = os.Rename(p+".tmp", p)
@@ -399,11 +582,11 @@ func (a *app) seasonsLoaded(album string, seasons []hongguo.Season) {
 	a.saveFollowed()
 }
 
-// refreshAlbums looks for new seasons of the collections followed, once a
-// launch, as My List shows them.
+// refreshAlbums looks for new seasons of the collections followed when My List
+// opens and re-checks them once their cached entry goes stale.
 func (a *app) refreshAlbums() {
 	for _, f := range a.albums {
-		if _, ok := a.seasons[f.AlbumID]; ok || len(f.Seasons) == 0 {
+		if len(f.Seasons) == 0 {
 			continue
 		}
 		a.seasonsOf(f.AlbumID, f.latest().Series)
