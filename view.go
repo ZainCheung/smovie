@@ -136,6 +136,7 @@ func (a *app) view(c *ui.Context) {
 		a.navBar(c, navScroll)
 		a.detailsDialog(c)
 		a.reserveCalendarDialog(c)
+		a.accountDialog(c)
 	})
 	a.syncSettings()
 	if a.pendingNotice != nil {
@@ -232,6 +233,8 @@ func (a *app) navBar(c *ui.Context, scrolled float32) {
 				if gear.Clicked() {
 					a.go_("settings")
 				}
+
+				a.navAccountButton(c)
 			})
 			if showWinControls {
 				a.navWindowControls(c)

@@ -36,6 +36,7 @@ var (
 	iconChevronUp    = icon(`<path d="m18 15-6-6-6 6"/>`)
 	iconList         = icon(`<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>`)
 	iconFeed         = icon(`<rect x="5" y="2" width="14" height="20" rx="2.5"/><path d="m10 9 5 3-5 3z"/>`)
+	iconUser         = icon(`<circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/>`)
 	iconWinMinimize  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="square"><path d="M2 6h8"/></svg>`))
 	iconWinMaximize  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="2" width="8" height="8" rx="0.5"/></svg>`))
 	iconWinRestore   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.5"/><path d="M3.5 3.5V2.5a.5.5 0 0 1 .5-.5h5.5a.5.5 0 0 1 .5.5V8a.5.5 0 0 1-.5.5h-1"/></svg>`))

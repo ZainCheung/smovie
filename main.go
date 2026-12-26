@@ -186,6 +186,21 @@ type app struct {
 	signerURL        string
 	signerToken      string
 
+	// Hongguo account session & native QR login dialog state.
+	// accountMu protects accountSnapshot for concurrent mediaServer HTTP reads.
+	accountMu         sync.RWMutex
+	accountSnapshot   *hongguo.AccountSession
+	account           *hongguo.AccountSession
+	accountGen        int
+	accountDialogOpen bool
+	loginGen          int
+	loginCancel       context.CancelFunc
+	qrLoading         bool
+	qrChallenge       *hongguo.QRLoginChallenge
+	qrBitmap          *ui.Bitmap
+	qrStatus          hongguo.QRPollStatus
+	qrErr             string
+
 	// Remote related recommendations (by series ID), trending search queries,
 	// and live search page state.
 	recommends          map[string]*loaded[[]hongguo.Series]
@@ -882,14 +897,17 @@ func main() {
 		_ = hongguo.SetSignerConfig(a.signerURL, a.signerToken)
 	}
 	srv, err := startMediaServer(a.lib, playerEvents{
-		step:       a.step,
-		retry:      a.retry,
-		meta:       a.meta,
-		progress:   a.progress,
-		fullScreen: a.fullScreen,
-		quality:    a.setQuality,
-		feedStep:   a.feedStepFromPlayer,
-		feedAction: a.feedActionFromPlayer,
+		step:          a.step,
+		retry:         a.retry,
+		meta:          a.meta,
+		progress:      a.progress,
+		fullScreen:    a.fullScreen,
+		quality:       a.setQuality,
+		feedStep:      a.feedStepFromPlayer,
+		feedAction:    a.feedActionFromPlayer,
+		accountStatus: a.playerAccountStatus,
+		openLogin:     a.openLoginFromPlayer,
+		postDanmaku:   a.postDanmakuFromPlayer,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -947,6 +965,7 @@ func main() {
 		}
 		a.watchUpdates()
 		a.startReservationMonitor()
+		a.restoreAccount()
 		a.checkForUpdateOnLaunch()
 		a.checkForProtocolUpdateOnLaunch()
 		if onReady != nil {

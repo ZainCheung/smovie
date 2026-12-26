@@ -17,6 +17,10 @@ func (a *app) settingsPage(c *ui.Context) {
 	ui.Column(c).Gap(26).Padding(navHeight+28, pagePad, 56, pagePad).MaxWidth(860).Children(func() {
 		ui.Text(c, "设置").FontSize(28).FontWeight(800)
 
+		section(c, "红果账号", func() {
+			a.accountSettingsRows(c)
+		})
+
 		section(c, "播放", func() {
 			settingRow(c, "自动连播", "一集播完后自动播放下一集", func() {
 				ui.Switch(c.Key("auto"), &a.autoNext).Label("自动连播")
@@ -74,6 +78,51 @@ func (a *app) settingsPage(c *ui.Context) {
 		})
 
 		section(c, "关于", func() { a.aboutRows(c) })
+	})
+}
+
+func (a *app) accountSettingsRows(c *ui.Context) {
+	if a.account == nil || strings.TrimSpace(a.account.Cookie) == "" {
+		settingRow(c, "红果账号", "未登录 · 登录后可在播放器中发送官方时间轴弹幕", func() {
+			if ui.Button(c.Key("settings-account-login"), "扫码登录").Clicked() {
+				a.openAccountDialog()
+			}
+		})
+		return
+	}
+
+	nick := strings.TrimSpace(a.account.Nickname)
+	if nick == "" {
+		nick = "红果用户"
+	}
+	detail := "已登录红果账号"
+	if uid := strings.TrimSpace(a.account.UserID); uid != "" {
+		detail = "用户 ID：" + uid
+	}
+	ui.Row(c.Key("row-account-signed-in")).AlignItems(ui.Center).Gap(16).Padding(14, 18).Children(func() {
+		ui.Box(c).Size(40, 40).Radius(20).Clip().Shrink(0).Center().Background(rgba(229, 9, 20, 190)).Children(func() {
+			var shownImg ui.ImageSource
+			var fade float32 = 1
+			if a.account.Avatar != "" && a.images != nil {
+				pic := a.images.Get(c, a.account.Avatar, imgSmall, true)
+				if pic.Img != nil {
+					shownImg = pic.Img
+					fade = pic.Fade
+				}
+			}
+			if shownImg != nil {
+				ui.Image(c, shownImg).Fill().Fit(ui.Cover).Opacity(fade)
+			} else {
+				ui.Text(c, accountInitial(nick)).FontSize(16).FontWeight(800).TextColor(colorWhite).SingleLine()
+			}
+		})
+		ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+			ui.Text(c, nick).FontSize(15).FontWeight(700).SingleLine()
+			ui.Text(c, detail).FontSize(12).TextColor(colorFaint).SingleLine()
+		})
+		if ui.Button(c.Key("settings-account-logout"), "退出登录").Clicked() {
+			a.logoutAccount()
+		}
 	})
 }
 

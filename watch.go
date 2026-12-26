@@ -42,13 +42,15 @@ func (a *app) watchPage(c *ui.Context) {
 	if s == nil {
 		return
 	}
-	if !a.detailsOpen {
+	if !a.detailsOpen && !a.accountDialogOpen {
 		for _, k := range playerKeys {
 			if c.Shortcut(k.mods, k.key) {
 				a.tellPlayer("smovie.key", k.name)
 				// The page takes the keys from now on: a held key's repeats and
 				// its release, which hold → at 2x, reach it only there.
-				a.player.Focus()
+				if a.player != nil {
+					a.player.Focus()
+				}
 			}
 		}
 	}
@@ -104,10 +106,14 @@ func (a *app) fullPlayer(c *ui.Context) {
 		a.setPlayerFull(false)
 		return
 	}
-	for _, k := range playerKeys {
-		if k.key != ui.KeyF && c.Shortcut(k.mods, k.key) {
-			a.tellPlayer("smovie.key", k.name)
-			a.player.Focus()
+	if !a.accountDialogOpen {
+		for _, k := range playerKeys {
+			if k.key != ui.KeyF && c.Shortcut(k.mods, k.key) {
+				a.tellPlayer("smovie.key", k.name)
+				if a.player != nil {
+					a.player.Focus()
+				}
+			}
 		}
 	}
 	_, h := c.Size()
