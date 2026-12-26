@@ -255,40 +255,74 @@ func TestServerPostDanmakuValidationAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("errPlayerAuthRequired returns 401 AUTH_REQUIRED", func(t *testing.T) {
-		srv, err := startMediaServer(nil, playerEvents{
-			postDanmaku: func(ctx context.Context, req playerDanmakuPost) (hongguo.Danmaku, string, error) {
-				return hongguo.Danmaku{}, "", fmt.Errorf("登录已过期: %w", errPlayerAuthRequired)
+	t.Run("errPlayerAuthRequired strips prefix and redacts secrets", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			err     error
+			want    string
+			forbids []string
+		}{
+			{
+				name:    "bare sentinel falls back to chinese default",
+				err:     errPlayerAuthRequired,
+				want:    "请先登录红果账号",
+				forbids: []string{"player auth required"},
 			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		body := `{"seriesId":"123456","vid":"654321","text":"测试弹幕","offsetMs":1000,"durationMs":30000}`
-		res, err := http.Post(srv.base+"/danmaku", "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		if res.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("status=%d, want 401", res.StatusCode)
-		}
-		var out struct {
-			OK   bool   `json:"ok"`
-			Code string `json:"code"`
-		}
-		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
-			t.Fatal(err)
-		}
-		if out.OK || out.Code != "AUTH_REQUIRED" {
-			t.Fatalf("unexpected response: %+v", out)
+			{
+				name:    "wrapped prefix is stripped cleanly",
+				err:     fmt.Errorf("%w: 红果账号会话已过期，请重新扫码登录", errPlayerAuthRequired),
+				want:    "红果账号会话已过期，请重新扫码登录",
+				forbids: []string{"player auth required"},
+			},
+			{
+				name:    "auth error redacts cookie and url",
+				err:     fmt.Errorf("%w: https://hongguoduanju.com/check sessionid=secret123", errPlayerAuthRequired),
+				want:    "[地址] sessionid=[已隐藏]",
+				forbids: []string{"player auth required", "secret123", "hongguoduanju.com"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, err := startMediaServer(nil, playerEvents{
+					postDanmaku: func(ctx context.Context, req playerDanmakuPost) (hongguo.Danmaku, string, error) {
+						return hongguo.Danmaku{}, "", tc.err
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				body := `{"seriesId":"123456","vid":"654321","text":"测试弹幕","offsetMs":1000,"durationMs":30000}`
+				res, err := http.Post(srv.base+"/danmaku", "application/json", strings.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				if res.StatusCode != http.StatusUnauthorized {
+					t.Fatalf("status=%d, want 401", res.StatusCode)
+				}
+				var out struct {
+					OK    bool   `json:"ok"`
+					Code  string `json:"code"`
+					Error string `json:"error"`
+				}
+				if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+					t.Fatal(err)
+				}
+				if out.OK || out.Code != "AUTH_REQUIRED" || out.Error != tc.want {
+					t.Fatalf("got %+v, want error %q", out, tc.want)
+				}
+				for _, f := range tc.forbids {
+					if strings.Contains(out.Error, f) {
+						t.Errorf("error %q leaked forbidden substring %q", out.Error, f)
+					}
+				}
+			})
 		}
 	})
 
-	t.Run("upstream error returns 502 ERROR", func(t *testing.T) {
+	t.Run("upstream error returns 502 ERROR and redacts credentials", func(t *testing.T) {
 		srv, err := startMediaServer(nil, playerEvents{
 			postDanmaku: func(ctx context.Context, req playerDanmakuPost) (hongguo.Danmaku, string, error) {
-				return hongguo.Danmaku{}, "", errors.New("upstream rate limited")
+				return hongguo.Danmaku{}, "", errors.New("POST https://api5-normal-sinfonlinea.fqnovel.com/add failed: Cookie: sessionid_ss=topsecret99; passport_csrf_token=csrf88")
 			},
 		})
 		if err != nil {
@@ -311,8 +345,13 @@ func TestServerPostDanmakuValidationAndErrors(t *testing.T) {
 		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 			t.Fatal(err)
 		}
-		if out.OK || out.Code != "ERROR" || out.Error != "upstream rate limited" {
+		if out.OK || out.Code != "ERROR" || out.Error == "" {
 			t.Fatalf("unexpected response: %+v", out)
+		}
+		for _, leaked := range []string{"topsecret99", "csrf88", "fqnovel.com"} {
+			if strings.Contains(out.Error, leaked) {
+				t.Fatalf("502 error leaked %q: %q", leaked, out.Error)
+			}
 		}
 	})
 }
@@ -431,6 +470,9 @@ func TestPlayerHTMLContainsDanmakuComposeAndHooks(t *testing.T) {
 		`AUTH_REQUIRED`,
 		`body.feed #dm-form{display:none}`,
 		`@media (max-width:680px){ #dm-form{display:none} }`,
+		`if (Date.now() - dmCompAt < 80) {`,
+		`if (dmTyping()) dmInput.blur();`,
+		`document.body.classList.remove('dm-typing');`,
 	}
 	for _, needle := range mustContain {
 		if !strings.Contains(html, needle) {

@@ -25,7 +25,35 @@ var (
 	vidPattern            = regexp.MustCompile(`^\d{1,30}$`)
 	keyPattern            = regexp.MustCompile(`^\d{1,30}(_\d{1,5})?$`) // see mediaKey
 	errPlayerAuthRequired = errors.New("player auth required")
+	playerRedactURLRe     = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	playerRedactCookieRe  = regexp.MustCompile(`(?i)\b(sessionid_ss|sessionid|sid_tt|sid_guard|uid_tt_ss|uid_tt|odin_tt|passport_csrf_token|token)\s*=\s*[^;\s,'"&]+`)
+	playerRedactHeaderRe  = regexp.MustCompile(`(?i)\b(cookie|authorization|x-tt-token|x-tt-passport-csrf-token)\s*:\s*[^\r\n]+`)
 )
+
+func redactPlayerError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	msg = playerRedactURLRe.ReplaceAllString(msg, "[地址]")
+	msg = playerRedactCookieRe.ReplaceAllString(msg, "$1=[已隐藏]")
+	msg = playerRedactHeaderRe.ReplaceAllString(msg, "$1: [已隐藏]")
+	msg = strings.NewReplacer("\r", " ", "\n", " ").Replace(msg)
+	return strings.TrimSpace(msg)
+}
+
+func formatPlayerAuthError(err error) string {
+	msg := redactPlayerError(err)
+	prefix := errPlayerAuthRequired.Error()
+	if strings.HasPrefix(msg, prefix) {
+		msg = strings.TrimSpace(strings.TrimPrefix(msg, prefix))
+		msg = strings.TrimSpace(strings.TrimLeft(msg, ":：-"))
+	}
+	if msg == "" {
+		return "请先登录红果账号"
+	}
+	return msg
+}
 
 type playerAccountState struct {
 	SignedIn bool   `json:"signedIn"`
@@ -345,14 +373,18 @@ func startMediaServer(lib *library, events playerEvents) (*mediaServer, error) {
 				writeJSONStatus(w, http.StatusUnauthorized, danmakuPostResp{
 					OK:    false,
 					Code:  "AUTH_REQUIRED",
-					Error: err.Error(),
+					Error: formatPlayerAuthError(err),
 				})
 				return
+			}
+			msg := redactPlayerError(err)
+			if msg == "" {
+				msg = "弹幕发送失败"
 			}
 			writeJSONStatus(w, http.StatusBadGateway, danmakuPostResp{
 				OK:    false,
 				Code:  "ERROR",
-				Error: err.Error(),
+				Error: msg,
 			})
 			return
 		}
@@ -1446,6 +1478,12 @@ dmInput.addEventListener('keydown', e => {
     setTimeout(() => { dmBlockSubmit = false; }, 100);
     return;
   }
+  if (Date.now() - dmCompAt < 80) {
+    e.preventDefault();
+    dmBlockSubmit = true;
+    setTimeout(() => { dmBlockSubmit = false; }, 100);
+    return;
+  }
   e.preventDefault();
   dmSubmit();
 });
@@ -1479,6 +1517,10 @@ let feedLoadSub = '';
 let lastFeedWheel = 0;
 function paintFeed() {
   document.body.classList.toggle('feed', feedMode);
+  if (feedMode) {
+    if (dmTyping()) dmInput.blur();
+    document.body.classList.remove('dm-typing');
+  }
   const coverEl = $('feed-cover');
   if (!feedMode || !feedData || !feedData.active) {
     coverEl.classList.remove('show');
