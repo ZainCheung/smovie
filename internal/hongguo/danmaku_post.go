@@ -128,15 +128,25 @@ func checkDanmakuPostResponse(payload map[string]any) (map[string]any, error) {
 		return nil, errors.New("发送弹幕失败：响应格式异常")
 	}
 	data, _ := payload["data"].(map[string]any)
+	detail := ""
+	if data != nil {
+		detail = cleanAccountText(accountFirstNonEmpty(jsonString(data["description"]), jsonString(data["message"])))
+	}
+	if detail == "" {
+		detail = cleanAccountText(accountFirstNonEmpty(jsonString(payload["message"]), jsonString(payload["msg"])))
+	}
+
 	var code string
 	if data != nil {
 		if c := strings.TrimSpace(jsonString(data["error_code"])); c != "" && c != "0" {
 			code = c
 		}
 	}
+	topCodeRaw, hasTopCode := payload["code"]
+	topCode := strings.TrimSpace(jsonString(topCodeRaw))
 	if code == "" {
-		if c := strings.TrimSpace(jsonString(payload["code"])); c != "" && c != "0" {
-			code = c
+		if topCode != "" && topCode != "0" {
+			code = topCode
 		} else if c := strings.TrimSpace(jsonString(payload["error_code"])); c != "" && c != "0" {
 			code = c
 		}
@@ -144,13 +154,6 @@ func checkDanmakuPostResponse(payload map[string]any) (map[string]any, error) {
 	if code != "" {
 		if code == "1009" {
 			return nil, fmt.Errorf("%w（错误码 %s）", ErrAccountExpired, code)
-		}
-		detail := ""
-		if data != nil {
-			detail = cleanAccountText(accountFirstNonEmpty(jsonString(data["description"]), jsonString(data["message"])))
-		}
-		if detail == "" {
-			detail = cleanAccountText(accountFirstNonEmpty(jsonString(payload["message"]), jsonString(payload["msg"])))
 		}
 		if isAuthFailureMessage(detail) {
 			return nil, fmt.Errorf("%w：%s", ErrAccountExpired, detail)
@@ -162,6 +165,15 @@ func checkDanmakuPostResponse(payload map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("发送弹幕失败（错误码 %s）", code)
 		}
 		return nil, errors.New("发送弹幕失败")
+	}
+	if !hasTopCode || topCode != "0" {
+		if isAuthFailureMessage(detail) {
+			return nil, fmt.Errorf("%w：%s", ErrAccountExpired, detail)
+		}
+		if detail != "" && !strings.EqualFold(detail, "success") {
+			return nil, fmt.Errorf("发送弹幕失败：%s", detail)
+		}
+		return nil, errors.New("发送弹幕失败：响应缺少状态码")
 	}
 	return data, nil
 }

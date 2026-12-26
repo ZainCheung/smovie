@@ -248,6 +248,10 @@ func TestPostDanmakuErrorsAndRetry(t *testing.T) {
 		{"data error_code 1009", http.StatusOK, `{"code":0,"data":{"error_code":1009,"description":"请先登录"}}`, true},
 		{"expired message", http.StatusOK, `{"code":2001,"message":"登录态已过期"}`, true},
 		{"non-auth business error", http.StatusOK, `{"code":10001,"message":"发送太频繁，请稍后再试"}`, false},
+		{"missing code empty object", http.StatusOK, `{}`, false},
+		{"missing code message error", http.StatusOK, `{"message":"error"}`, false},
+		{"null code", http.StatusOK, `{"code":null,"data":{}}`, false},
+		{"missing code with expired text", http.StatusOK, `{"message":"登录态失效，请重新登录"}`, true},
 	}
 
 	for _, tc := range cases {

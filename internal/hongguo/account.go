@@ -577,12 +577,14 @@ func followQRRedirect(ctx context.Context, rawTarget string, jar *accountCookieJ
 }
 
 func isAllowedQRRedirect(u *url.URL, baseURL *url.URL) bool {
-	if u == nil {
+	if u == nil || u.User != nil {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Hostname())
-	if scheme == "https" && (host == "hongguoduanju.com" || strings.HasSuffix(host, ".hongguoduanju.com")) {
+	port := u.Port()
+	if scheme == "https" && (port == "" || port == "443") &&
+		(host == "hongguoduanju.com" || strings.HasSuffix(host, ".hongguoduanju.com")) {
 		return true
 	}
 	// In tests where accountWebBase points to a local httptest.Server, allow

@@ -308,6 +308,7 @@ func TestPollQRLoginRedirectSecurityAndLimit(t *testing.T) {
 	prodBase, _ := url.Parse(defaultAccountWebBase)
 	allowed := []string{
 		"https://hongguoduanju.com/callback",
+		"https://hongguoduanju.com:443/callback",
 		"https://sso.hongguoduanju.com/auth?ok=1",
 		"https://a.b.hongguoduanju.com/",
 	}
@@ -319,6 +320,9 @@ func TestPollQRLoginRedirectSecurityAndLimit(t *testing.T) {
 	}
 	blocked := []string{
 		"http://hongguoduanju.com/callback",
+		"https://hongguoduanju.com:8443/callback",
+		"https://user:pass@hongguoduanju.com/callback",
+		"https://user@sso.hongguoduanju.com/callback",
 		"https://evil.com/steal",
 		"https://hongguoduanju.com.evil.com/steal",
 		"https://fakehongguoduanju.com/steal",
