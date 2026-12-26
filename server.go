@@ -3,24 +3,42 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"smovie/internal/hongguo"
 )
 
 var (
-	vidPattern = regexp.MustCompile(`^\d{1,30}$`)
-	keyPattern = regexp.MustCompile(`^\d{1,30}(_\d{1,5})?$`) // see mediaKey
+	vidPattern            = regexp.MustCompile(`^\d{1,30}$`)
+	keyPattern            = regexp.MustCompile(`^\d{1,30}(_\d{1,5})?$`) // see mediaKey
+	errPlayerAuthRequired = errors.New("player auth required")
 )
+
+type playerAccountState struct {
+	SignedIn bool   `json:"signedIn"`
+	Nickname string `json:"nickname,omitempty"`
+}
+
+type playerDanmakuPost struct {
+	SeriesID   string `json:"seriesId"`
+	VID        string `json:"vid"`
+	Text       string `json:"text"`
+	OffsetMS   int64  `json:"offsetMs"`
+	DurationMS int64  `json:"durationMs"`
+}
 
 // episodeInfo is the episode the player page shows.
 type episodeInfo struct {
@@ -76,6 +94,12 @@ type playerEvents struct {
 	feedStep func(delta int)
 	// feedAction handles actions from the paused feed overlay card.
 	feedAction func(action, value string)
+	// accountStatus reports the current Hongguo account sign-in state.
+	accountStatus func() playerAccountState
+	// openLogin asks the host to open the QR login dialog.
+	openLogin func()
+	// postDanmaku posts a timeline danmaku comment through the host account.
+	postDanmaku func(ctx context.Context, req playerDanmakuPost) (hongguo.Danmaku, string, error)
 }
 
 // mediaServer serves the player page and the decrypted episodes to the
@@ -150,7 +174,36 @@ func (s *mediaServer) episodeDanmaku(seriesID, vid string) ([]hongguo.Danmaku, e
 	}
 	s.mu.Unlock()
 	<-e.done
-	return e.items, e.err
+	s.mu.Lock()
+	items := append([]hongguo.Danmaku(nil), e.items...)
+	err := e.err
+	s.mu.Unlock()
+	return items, err
+}
+
+// appendDanmaku inserts a newly posted danmaku into the cached episode list
+// in ascending Time order when the episode's danmaku has already finished loading.
+func (s *mediaServer) appendDanmaku(vid string, item hongguo.Danmaku) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.danmaku[vid]
+	if e == nil {
+		return
+	}
+	select {
+	case <-e.done:
+	default:
+		return
+	}
+	if e.err != nil {
+		return
+	}
+	idx := sort.Search(len(e.items), func(i int) bool {
+		return e.items[i].Time > item.Time
+	})
+	e.items = append(e.items, hongguo.Danmaku{})
+	copy(e.items[idx+1:], e.items[idx:])
+	e.items[idx] = item
 }
 
 func startMediaServer(lib *library, events playerEvents) (*mediaServer, error) {
@@ -205,6 +258,116 @@ func startMediaServer(lib *library, events playerEvents) (*mediaServer, error) {
 			res.Error = err.Error()
 		}
 		writeJSON(w, res)
+	})
+	mux.HandleFunc("GET /account/status", func(w http.ResponseWriter, r *http.Request) {
+		st := playerAccountState{}
+		if s.events.accountStatus != nil {
+			st = s.events.accountStatus()
+		}
+		writeJSON(w, st)
+	})
+	mux.HandleFunc("POST /account/login", func(w http.ResponseWriter, r *http.Request) {
+		if s.events.openLogin != nil {
+			s.events.openLogin()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /danmaku", func(w http.ResponseWriter, r *http.Request) {
+		type danmakuPostResp struct {
+			OK        bool             `json:"ok"`
+			Code      string           `json:"code,omitempty"`
+			Error     string           `json:"error,omitempty"`
+			CommentID string           `json:"commentId,omitempty"`
+			Item      *hongguo.Danmaku `json:"item,omitempty"`
+		}
+		const maxDanmakuBody = 8192
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxDanmakuBody+1))
+		if err != nil || len(body) > maxDanmakuBody {
+			writeJSONStatus(w, http.StatusBadRequest, danmakuPostResp{
+				OK:    false,
+				Code:  "INVALID",
+				Error: "请求内容无效或过大",
+			})
+			return
+		}
+		var req playerDanmakuPost
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSONStatus(w, http.StatusBadRequest, danmakuPostResp{
+				OK:    false,
+				Code:  "INVALID",
+				Error: "请求格式无效",
+			})
+			return
+		}
+		if !vidPattern.MatchString(req.SeriesID) || !vidPattern.MatchString(req.VID) {
+			writeJSONStatus(w, http.StatusBadRequest, danmakuPostResp{
+				OK:    false,
+				Code:  "INVALID",
+				Error: "当前剧集参数无效",
+			})
+			return
+		}
+		req.Text = strings.TrimSpace(req.Text)
+		if req.Text == "" || utf8.RuneCountInString(req.Text) > 50 {
+			writeJSONStatus(w, http.StatusBadRequest, danmakuPostResp{
+				OK:    false,
+				Code:  "INVALID",
+				Error: "弹幕内容需为 1–50 个字",
+			})
+			return
+		}
+		for _, ch := range req.Text {
+			if (ch < 0x20 && ch != '\n') || (ch >= 0x7f && ch <= 0x9f) {
+				writeJSONStatus(w, http.StatusBadRequest, danmakuPostResp{
+					OK:    false,
+					Code:  "INVALID",
+					Error: "弹幕内容包含不支持的控制字符",
+				})
+				return
+			}
+		}
+		if req.OffsetMS < 0 {
+			req.OffsetMS = 0
+		}
+		if s.events.postDanmaku == nil {
+			writeJSONStatus(w, http.StatusUnauthorized, danmakuPostResp{
+				OK:    false,
+				Code:  "AUTH_REQUIRED",
+				Error: "请先登录红果账号",
+			})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		defer cancel()
+		item, commentID, err := s.events.postDanmaku(ctx, req)
+		if err != nil {
+			if errors.Is(err, errPlayerAuthRequired) {
+				writeJSONStatus(w, http.StatusUnauthorized, danmakuPostResp{
+					OK:    false,
+					Code:  "AUTH_REQUIRED",
+					Error: err.Error(),
+				})
+				return
+			}
+			writeJSONStatus(w, http.StatusBadGateway, danmakuPostResp{
+				OK:    false,
+				Code:  "ERROR",
+				Error: err.Error(),
+			})
+			return
+		}
+		if item.Text == "" {
+			item.Text = req.Text
+		}
+		if item.Color == "" {
+			item.Color = "#FFFFFF"
+		}
+		s.appendDanmaku(req.VID, item)
+		writeJSONStatus(w, http.StatusOK, danmakuPostResp{
+			OK:        true,
+			CommentID: commentID,
+			Item:      &item,
+		})
 	})
 	mux.HandleFunc("GET /qualities", func(w http.ResponseWriter, r *http.Request) {
 		vid := r.URL.Query().Get("v")
@@ -305,8 +468,13 @@ func customControls() bool {
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
+	writeJSONStatus(w, http.StatusOK, v)
+}
+
+func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
@@ -512,6 +680,7 @@ body.active .side{opacity:1;pointer-events:auto}
 body.nodm #dm{display:none}
 #dm span{position:absolute;left:0;top:0;white-space:nowrap;font-weight:700;line-height:1;will-change:transform;
   text-shadow:0 0 1px #000,0 0 1px #000,0 1px 2px rgba(0,0,0,.8);opacity:.92}
+#dm span.dm-mine{padding:2px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.58);background:rgba(0,0,0,.32)}
 #dm span b{font-weight:400;font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;padding:0 .05em;text-shadow:none}
 .dm-off,body.nodm .dm-on{display:none} body.nodm .dm-off{display:block}
 #toast{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:8px 16px;border-radius:10px;background:rgba(0,0,0,.75);
@@ -521,24 +690,41 @@ body.nodm #dm{display:none}
 #bar{display:none}
 body.custom #bar{display:flex;flex-direction:column}
 body.custom .side{display:none}
-body.custom:not(.active):not(.paused){cursor:none}
+body.custom:not(.active):not(.paused):not(.dm-typing){cursor:none}
 #bar{position:fixed;left:12px;right:12px;bottom:12px;padding:3px 8px;border-radius:12px;background:rgba(36,36,38,.58);
   -webkit-backdrop-filter:blur(24px) saturate(1.8);backdrop-filter:blur(24px) saturate(1.8);
   box-shadow:0 8px 30px rgba(0,0,0,.35),inset 0 0 0 .5px rgba(255,255,255,.12);
   opacity:0;transform:translateY(6px);pointer-events:none;
   transition:opacity .24s var(--ease-out),transform .24s var(--ease-out),padding .24s var(--ease-out),border-radius .24s var(--ease-out),background .24s var(--ease-out)}
-body.paused #bar,body.active #bar{opacity:1;transform:translateY(0);pointer-events:auto}
-body.active #bar{padding:4px 8px 6px;border-radius:20px;background:rgba(36,36,38,.62)}
+body.paused #bar,body.active #bar,body.dm-typing #bar{opacity:1;transform:translateY(0);pointer-events:auto}
+body.active #bar,body.dm-typing #bar{padding:4px 8px 6px;border-radius:20px;background:rgba(36,36,38,.62)}
 #seek{display:flex;align-items:center;min-width:0;padding:0 8px}
 #ctrls-wrap{height:0;overflow:hidden;pointer-events:none;transition:height .24s var(--ease-out)}
-body.active #ctrls-wrap{height:36px;pointer-events:auto}
+body.active #ctrls-wrap,body.dm-typing #ctrls-wrap{height:36px;pointer-events:auto}
 #bar.menu-open #ctrls-wrap{overflow:visible}
 #ctrls{display:flex;align-items:center;justify-content:space-between;column-gap:8px;height:36px;
   opacity:0;transform:translateY(6px);
   transition:opacity .12s var(--ease-out),transform .18s var(--ease-out)}
-body.active #ctrls{opacity:1;transform:translateY(0);
+body.active #ctrls,body.dm-typing #ctrls{opacity:1;transform:translateY(0);
   transition:opacity .18s var(--ease-out) .05s,transform .24s var(--ease-out)}
-.grp{display:flex;align-items:center;gap:4px}
+.grp{display:flex;align-items:center;gap:4px;flex:none}
+#dm-form{flex:1 1 180px;max-width:340px;min-width:0;height:30px;margin:0 4px;padding:2px 3px 2px 12px;border-radius:15px;
+  display:flex;align-items:center;gap:6px;background:rgba(255,255,255,.1);
+  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.15);
+  transition:background .15s,box-shadow .15s,opacity .15s}
+#dm-form:hover{background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.28)}
+#dm-form:focus-within{background:rgba(18,18,22,.72);box-shadow:inset 0 0 0 1px rgba(255,255,255,.38)}
+#dm-form.guest{cursor:pointer}
+#dm-form.disabled{opacity:.45}
+#dm-input{flex:1;min-width:0;height:100%;border:0;outline:none;background:transparent;padding:0;
+  color:rgba(255,255,255,.94);font:inherit;font-size:12.5px;-webkit-user-select:text;user-select:text}
+#dm-input::placeholder{color:rgba(255,255,255,.52)}
+#dm-form.guest #dm-input{cursor:pointer;caret-color:transparent}
+#dm-send{flex:none;height:24px;padding:0 11px;border-radius:12px;background:rgba(255,255,255,.16);
+  color:rgba(255,255,255,.94);font-size:12px;font-weight:600;transition:background .15s,opacity .15s}
+#dm-send:hover:not([disabled]){background:rgba(229,9,20,.9);color:#fff}
+#dm-send[disabled]{opacity:.45;cursor:default}
+body.feed #dm-form{display:none}
 .cb{position:relative;width:36px;height:36px;border-radius:18px;background:none;display:flex;align-items:center;justify-content:center;
   color:rgba(255,255,255,.92);transition:background .15s,transform .1s;flex:none}
 .cb:hover{background:rgba(255,255,255,.14);color:#fff}
@@ -634,6 +820,7 @@ body.feed.paused #feed-card{opacity:1;transform:translateY(0) scale(1);pointer-e
 #feed-cover-fg{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;gap:12px;max-width:460px}
 #feed-cover h2{margin:0;font-size:20px;font-weight:800}
 #feed-cover p{margin:0;font-size:13px;color:rgba(255,255,255,.72)}
+@media (max-width:680px){ #dm-form{display:none} }
 @media (max-width:420px){ .time{display:none} }
 @media (prefers-reduced-motion:reduce){
   #bar,#ctrls{transform:none}
@@ -705,6 +892,7 @@ body.feed.paused #feed-card{opacity:1;transform:translateY(0) scale(1);pointer-e
           <div class="track" id="volbar"><div class="rail"></div><div class="fill"></div><div class="knob"></div></div></div>
         <span class="time"><span id="tcur">0:00</span> / <span id="tdur">0:00</span></span>
       </div>
+      <form id="dm-form" autocomplete="off"><input id="dm-input" type="text" maxlength="50" placeholder="登录后发弹幕…" readonly /><button type="submit" id="dm-send">登录</button></form>
       <div class="grp" id="br">
         <button class="cb" id="dmb" title="弹幕 (D)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-on"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="M6.5 9.5h6M9 13.5h8.5M6.5 13.5h.01M15.5 9.5h2"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-off"><rect x="2.5" y="4.5" width="19" height="15" rx="3" opacity=".55"/><path d="M6.5 9.5h6M9 13.5h8.5" opacity=".55"/><path d="m4 3 16 18"/></svg></button>
         <div class="wrap"><button class="cb" id="q" title="清晰度">清晰度</button><div class="menu" id="qmenu"></div></div>
@@ -747,6 +935,7 @@ const hasNext = () => cur && (!cur.total || cur.ep < cur.total);
 let refreshNav = function () {
   $('ftitle').textContent = cur ? (cur.title ? cur.title + '  ' : '') + '第 ' + cur.ep + ' 集' : '';
   $('prev').hidden = !hasPrev(); $('next').hidden = !hasNext(); $('endnext').hidden = !hasNext();
+  syncDanmakuInput();
   if ('mediaSession' in navigator) {
     try {
       navigator.mediaSession.setActionHandler('previoustrack', hasPrev() ? () => step('prev') : null);
@@ -1013,6 +1202,7 @@ function dmVideoReady() {
 function dmClear() { for (const a of dm.live) a.cancel(); dm.live.clear(); dmLayer.textContent = ''; dm.lanes = []; dm.recent.clear(); }
 function dmSeek() {
   dmClear();
+  for (const it of dm.items) if (it && it._skipOnce) delete it._skipOnce;
   const t = dmVideoReady() ? v.currentTime : 0;
   dm.lastTime = t;
   let lo = 0, hi = dm.items.length;
@@ -1057,16 +1247,19 @@ function dmFill(el, text) {
   if (last < text.length) el.append(text.slice(last));
 }
 function dmSize() { const h = innerHeight; return Math.round(Math.max(14, Math.min(26, h / 26))); }
-function dmShoot(item) {
+function dmShoot(item, mine) {
   // The API repeats a comment at nearly the same time: show it once.
-  const seen = dm.recent.get(item.text);
-  if (seen !== undefined && Math.abs(item.time - seen) < 3) return;
+  if (!mine) {
+    const seen = dm.recent.get(item.text);
+    if (seen !== undefined && Math.abs(item.time - seen) < 3) return;
+  }
   dm.recent.set(item.text, item.time);
   if (dm.recent.size > 300) dm.recent.clear();
   const size = dmSize(), laneH = Math.round(size * 1.45), W = dmLayer.clientWidth;
   const lanes = Math.max(1, Math.floor(dmLayer.clientHeight / laneH));
-  if (dm.live.size >= 80) return;
+  if (!mine && dm.live.size >= 80) return;
   const el = document.createElement('span');
+  if (mine) el.className = 'dm-mine';
   dmFill(el, item.text); el.style.fontSize = size + 'px'; el.style.color = item.color || '#fff';
   dmLayer.appendChild(el);
   const w = el.offsetWidth, now = v.currentTime, speed = (W + w) / DM_SECONDS;
@@ -1076,7 +1269,10 @@ function dmShoot(item) {
     // The one before has wholly come in, and leaves before this reaches the left.
     if (!p || (now >= p.t + p.w / p.speed && now + W / speed >= p.t + (W + p.w) / p.speed)) { lane = i; break; }
   }
-  if (lane < 0) { el.remove(); return; }
+  if (lane < 0) {
+    if (!mine) { el.remove(); return; }
+    lane = 0;
+  }
   dm.lanes[lane] = { t: now, w, speed };
   el.style.top = (lane * laneH + 6) + 'px';
   const a = el.animate([{ transform: 'translateX(' + W + 'px)' }, { transform: 'translateX(' + (-w) + 'px)' }],
@@ -1095,7 +1291,8 @@ function dmTick() {
   // Those just passed; those left far behind, as after a stall, are skipped.
   while (dm.next < dm.items.length && dm.items[dm.next].time <= t) {
     const it = dm.items[dm.next++];
-    if (t - it.time < 1) dmShoot(it);
+    if (it._skipOnce) { delete it._skipOnce; continue; }
+    if (t - it.time < 1) dmShoot(it, !!it._mine);
   }
 }
 requestAnimationFrame(dmTick);
@@ -1114,6 +1311,166 @@ function dmToggle() {
 }
 document.body.classList.toggle('nodm', !dm.on);
 $('dmb').onclick = dmToggle;
+
+// --- danmaku compose & account sync ---
+const dmForm = $('dm-form'), dmInput = $('dm-input'), dmSend = $('dm-send');
+const DM_ID_RE = /^\d{1,30}$/;
+let account = { signedIn: false, nickname: '' };
+let dmSending = false, dmCooldownUntil = 0, dmCooldownTimer = 0;
+let dmComposing = false, dmCompAt = 0, dmBlockSubmit = false, lastLoginReq = 0;
+const dmTyping = () => document.activeElement === dmInput;
+const dmCanPost = () => !!(cur && DM_ID_RE.test(cur.seriesId || '') && DM_ID_RE.test(cur.vid || ''));
+function syncDanmakuInput() {
+  if (!dmForm || !dmInput || !dmSend) return;
+  if (!account.signedIn) {
+    dmForm.classList.add('guest');
+    dmForm.classList.remove('disabled');
+    dmInput.readOnly = true;
+    dmInput.disabled = false;
+    dmInput.placeholder = '登录后发弹幕…';
+    dmSend.textContent = '登录';
+    dmSend.disabled = false;
+    return;
+  }
+  dmForm.classList.remove('guest');
+  const ready = dmCanPost();
+  dmForm.classList.toggle('disabled', !ready);
+  dmInput.readOnly = false;
+  dmInput.disabled = !ready || dmSending;
+  dmInput.placeholder = ready ? '发一条弹幕…' : '当前视频暂不支持弹幕';
+  const left = Math.ceil((dmCooldownUntil - Date.now()) / 1000);
+  if (dmSending) {
+    dmSend.textContent = '发送中…';
+    dmSend.disabled = true;
+  } else if (left > 0) {
+    dmSend.textContent = left + 's';
+    dmSend.disabled = true;
+  } else {
+    dmSend.textContent = '发送';
+    dmSend.disabled = !ready;
+  }
+}
+function applyAccount(st) {
+  account = { signedIn: !!(st && st.signedIn), nickname: (st && st.nickname) || '' };
+  if (!account.signedIn && dmTyping()) dmInput.blur();
+  syncDanmakuInput();
+}
+function requestLogin() {
+  const now = Date.now();
+  if (now - lastLoginReq < 600) return;
+  lastLoginReq = now;
+  post('/account/login');
+  toast('请扫码登录红果账号');
+}
+function dmInsertAndShoot(targetVid, item) {
+  if (dm.vid !== targetVid) {
+    toast('弹幕已发送');
+    return;
+  }
+  const entry = Object.assign({ time: 0, text: '', color: '#FFFFFF' }, item, { _mine: true });
+  let idx = 0;
+  while (idx < dm.items.length && dm.items[idx].time <= entry.time) idx++;
+  dm.items.splice(idx, 0, entry);
+  if (dm.on) {
+    if (idx <= dm.next) dm.next++;
+    else entry._skipOnce = true;
+    dmShoot(entry, true);
+    toast('弹幕已发送');
+  } else {
+    if (idx <= dm.next) dm.next++;
+    toast('弹幕已发送（弹幕显示已关闭）');
+  }
+}
+async function dmSubmit() {
+  if (!account.signedIn) { requestLogin(); return; }
+  if (dmSending) return;
+  const left = Math.ceil((dmCooldownUntil - Date.now()) / 1000);
+  if (left > 0) { toast('发太快了，请 ' + left + ' 秒后再试'); return; }
+  if (!dmCanPost()) { toast('当前视频暂不支持发弹幕'); return; }
+  const text = dmInput.value.trim();
+  if (!text) { toast('请输入弹幕内容'); return; }
+  if (Array.from(text).length > 50) { toast('弹幕最多 50 个字'); return; }
+  const curSec = isFinite(v.currentTime) && v.currentTime > 0 ? v.currentTime : 0;
+  const durSec = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+  const targetVid = cur.vid, targetSeriesId = cur.seriesId;
+  dmSending = true;
+  syncDanmakuInput();
+  try {
+    const resp = await fetch('/danmaku', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        seriesId: targetSeriesId,
+        vid: targetVid,
+        text,
+        offsetMs: Math.round(curSec * 1000),
+        durationMs: Math.round(durSec * 1000),
+      }),
+    });
+    let res = null;
+    try { res = await resp.json(); } catch (_) {}
+    if (!resp.ok || !res || !res.ok) {
+      if (res && res.code === 'AUTH_REQUIRED') {
+        applyAccount({ signedIn: false });
+        toast(res.error || '登录已过期，请重新扫码登录');
+      } else {
+        toast((res && res.error) || '弹幕发送失败');
+      }
+      return;
+    }
+    dmInput.value = '';
+    if (dmTyping()) dmInput.blur();
+    dmCooldownUntil = Date.now() + 3000;
+    clearInterval(dmCooldownTimer);
+    dmCooldownTimer = setInterval(() => {
+      if (Date.now() >= dmCooldownUntil) { clearInterval(dmCooldownTimer); dmCooldownTimer = 0; }
+      syncDanmakuInput();
+    }, 250);
+    dmInsertAndShoot(targetVid, res.item || { time: curSec, text, color: '#FFFFFF' });
+  } catch (_) {
+    toast('弹幕发送失败，请稍后重试');
+  } finally {
+    dmSending = false;
+    syncDanmakuInput();
+  }
+}
+for (const evName of ['click', 'dblclick']) {
+  dmForm.addEventListener(evName, e => e.stopPropagation());
+}
+dmInput.addEventListener('compositionstart', () => { dmComposing = true; });
+dmInput.addEventListener('compositionend', () => { dmComposing = false; dmCompAt = Date.now(); });
+dmInput.addEventListener('keydown', e => {
+  if (e.key !== 'Enter') return;
+  if (dmComposing || e.isComposing || e.keyCode === 229) {
+    dmBlockSubmit = true;
+    setTimeout(() => { dmBlockSubmit = false; }, 100);
+    return;
+  }
+  e.preventDefault();
+  dmSubmit();
+});
+dmInput.addEventListener('focus', () => {
+  if (!account.signedIn) { dmInput.blur(); requestLogin(); return; }
+  document.body.classList.add('dm-typing');
+  wake();
+  clearTimeout(idleTimer);
+});
+dmInput.addEventListener('blur', () => {
+  document.body.classList.remove('dm-typing');
+  if (document.body.classList.contains('active')) resetIdle();
+  syncPaused();
+});
+dmInput.addEventListener('click', e => {
+  e.stopPropagation();
+  if (!account.signedIn) { e.preventDefault(); dmInput.blur(); requestLogin(); }
+});
+dmForm.addEventListener('submit', e => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!account.signedIn) { requestLogin(); return; }
+  if (dmComposing || dmBlockSubmit || Date.now() - dmCompAt < 80) return;
+  dmSubmit();
+});
 
 let feedMode = false;
 let feedData = null;
@@ -1177,7 +1534,9 @@ window.smovie = { load, pause: () => { hold.paused = false; holdEnd(true); v.pau
     if (!m || !m.active || (m.seriesId && m.seriesId !== prevID)) { feedPlayErr = ''; feedLoadSub = ''; }
     paintFeed();
   },
-  panel: on => { document.body.classList.toggle('panel', !!on); if (document.body.classList.contains('active')) resetIdle(); }, hostFS: setHostFS };
+  panel: on => { document.body.classList.toggle('panel', !!on); if (document.body.classList.contains('active')) resetIdle(); },
+  account: st => applyAccount(st),
+  hostFS: setHostFS };
 const feedCard = $('feed-card');
 for (const evName of ['click', 'dblclick', 'mousedown', 'pointerdown']) {
   feedCard.addEventListener(evName, e => e.stopPropagation());
@@ -1280,6 +1639,7 @@ function sleep() {
 }
 function resetIdle() {
   clearTimeout(idleTimer);
+  if (dmTyping()) return;
   idleTimer = setTimeout(sleep, 2000);
 }
 function wake() {
@@ -1290,11 +1650,15 @@ function syncPaused() {
   const shown = !!(v && v.paused && v.getAttribute('src') && !advancing && !(v.ended && goesOn())
     && $('loading').hidden && $('error').hidden && $('ended').hidden);
   document.body.classList.toggle('paused', shown);
+  if (dmTyping()) {
+    document.body.classList.add('active');
+    clearTimeout(idleTimer);
+  }
   paintFeed();
 }
-// The controls stay while the pointer is on them, drags or a menu is open.
+// The controls stay while the pointer is on them, typing, drags or a menu is open.
 let overBar = false;
-const busy = () => overBar || document.querySelector('.track.drag') || document.querySelector('.menu.open');
+const busy = () => overBar || dmTyping() || document.querySelector('.track.drag') || document.querySelector('.menu.open');
 document.addEventListener('mousemove', e => {
   if (!pointerMoved(e)) return;
   notePointer(e);
@@ -1450,6 +1814,14 @@ function release(k) {
 }
 // In the capture phase, so that the <video>'s own keys don't act twice.
 document.addEventListener('keydown', e => {
+  if (dmTyping()) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      dmInput.blur();
+    }
+    return;
+  }
   if (hold.locked) {
     if (e.repeat && e.key === hold.key) { e.preventDefault(); e.stopPropagation(); return; } // still held from before
     unlock();
@@ -1465,6 +1837,7 @@ document.addEventListener('keydown', e => {
   if (key(e.key, e.shiftKey)) { e.preventDefault(); e.stopPropagation(); }
 }, true);
 document.addEventListener('keyup', e => {
+  if (dmTyping()) return;
   if (!HOLD_KEYS[e.key]) return;
   e.preventDefault(); e.stopPropagation();
   if (hold.locked) { if (e.key === hold.key) hold.key = ''; return; }
@@ -1477,6 +1850,7 @@ window.smovie.autoNext = on => { if (cur) cur.autoNext = !!on; };
 window.smovie.preroll = preroll;
 window.smovie.holdLock = on => { hold.lockable = !!on; if (!on) holdEnd(true); };
 window.smovie.key = k => {
+  if (dmTyping()) return false;
   if (hold.locked) {
     // The held key's own repeats, still coming from the app, don't end it.
     if (k === hold.key && hold.app && Date.now() - hold.appLast < APP_GONE) { hold.appLast = Date.now(); return true; }
@@ -1632,5 +2006,6 @@ if (CUSTOM) setupControls();
 refreshNav();
 fetch('/current').then(r => r.json()).then(load).catch(() => {});
 fetch('/feed/state').then(r => r.json()).then(m => { if (m && m.active) window.smovie.feedMeta(m); }).catch(() => {});
+fetch('/account/status').then(r => r.json()).then(applyAccount).catch(() => {});
 </script>
 </body></html>`
