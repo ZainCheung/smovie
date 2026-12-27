@@ -740,23 +740,45 @@ body.active #ctrls-wrap,body.dm-typing #ctrls-wrap{height:36px;pointer-events:au
 body.active #ctrls,body.dm-typing #ctrls{opacity:1;transform:translateY(0);
   transition:opacity .18s var(--ease-out) .05s,transform .24s var(--ease-out)}
 .grp{display:flex;align-items:center;gap:4px;flex:none}
-#dm-form{flex:1 1 180px;max-width:340px;min-width:0;height:30px;margin:0 4px;padding:2px 3px 2px 12px;border-radius:15px;
-  display:flex;align-items:center;gap:6px;background:rgba(255,255,255,.1);
-  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.15);
-  transition:background .15s,box-shadow .15s,opacity .15s}
-#dm-form:hover{background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.28)}
-#dm-form:focus-within{background:rgba(18,18,22,.72);box-shadow:inset 0 0 0 1px rgba(255,255,255,.38)}
+#dm-bar{display:flex;align-items:center;flex:none;height:28px;margin-right:2px;border-radius:14px;overflow:hidden;
+  background:rgba(255,255,255,.075);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.09);
+  transition:background .18s var(--ease-out),box-shadow .18s var(--ease-out)}
+#dm-bar:hover{background:rgba(255,255,255,.115);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.15)}
+#dm-bar:focus-within{background:rgba(255,255,255,.145);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.24)}
+#dm-bar #dmb{width:30px;height:28px;border-radius:14px 0 0 14px;color:rgba(255,255,255,.86)}
+#dm-bar #dmb:hover{background:rgba(255,255,255,.09);color:#fff}
+#dm-bar #dmb svg{width:16px;height:16px}
+.dm-sep{width:1px;height:12px;flex:none;background:rgba(255,255,255,.14);pointer-events:none}
+#dm-form{flex:none;width:188px;max-width:28vw;min-width:0;height:100%;display:flex;align-items:center;
+  transition:width .22s var(--ease-out),opacity .15s}
+#dm-form:focus-within,#dm-form.has-text{width:236px}
 #dm-form.guest{cursor:pointer}
 #dm-form.disabled{opacity:.45}
-#dm-input{flex:1;min-width:0;height:100%;border:0;outline:none;background:transparent;padding:0;
-  color:rgba(255,255,255,.94);font:inherit;font-size:12.5px;-webkit-user-select:text;user-select:text}
-#dm-input::placeholder{color:rgba(255,255,255,.52)}
+#dm-input{flex:1;min-width:0;height:100%;border:0;outline:none;background:transparent;padding:0 6px 0 9px;
+  color:rgba(255,255,255,.94);caret-color:rgba(255,255,255,.88);font:inherit;font-size:12px;-webkit-user-select:text;user-select:text}
+#dm-input::placeholder{color:rgba(255,255,255,.42)}
 #dm-form.guest #dm-input{cursor:pointer;caret-color:transparent}
-#dm-send{flex:none;height:24px;padding:0 11px;border-radius:12px;background:rgba(255,255,255,.16);
-  color:rgba(255,255,255,.94);font-size:12px;font-weight:600;transition:background .15s,opacity .15s}
-#dm-send:hover:not([disabled]){background:rgba(229,9,20,.9);color:#fff}
-#dm-send[disabled]{opacity:.45;cursor:default}
+#dm-send{flex:none;width:22px;height:22px;margin-right:3px;padding:0;border-radius:50%;background:transparent;
+  color:rgba(255,255,255,.36);display:flex;align-items:center;justify-content:center;
+  transition:background .16s var(--ease-out),color .16s var(--ease-out),transform .12s var(--ease-out),opacity .15s}
+#dm-send .dm-ico{width:13px;height:13px;display:block}
+#dm-send .dm-lbl{display:none}
+#dm-send:hover:not([disabled]){background:rgba(255,255,255,.12);color:rgba(255,255,255,.78)}
+#dm-form.has-text #dm-send:not([disabled]){background:#e50914;color:#fff}
+#dm-form.has-text #dm-send:hover:not([disabled]){background:#f41822;color:#fff}
+#dm-send:active:not([disabled]){transform:scale(.92)}
+#dm-send[disabled]{opacity:.38;cursor:default}
+#dm-form.guest #dm-send{width:auto;padding:0 9px;height:22px;border-radius:11px;background:rgba(255,255,255,.1);
+  font-size:11.5px;font-weight:600;color:rgba(255,255,255,.82)}
+#dm-form.guest #dm-send .dm-ico{display:none}
+#dm-form.guest #dm-send .dm-lbl{display:inline}
+#dm-form.guest #dm-send:hover:not([disabled]){background:rgba(229,9,20,.88);color:#fff}
+body.feed #dm-bar,body.feed #dm-bar:hover,body.feed #dm-bar:focus-within{background:none;box-shadow:none;height:auto;border-radius:0;margin-right:0;overflow:visible}
+body.feed .dm-sep{display:none}
 body.feed #dm-form{display:none}
+body.feed #dm-bar #dmb{width:36px;height:36px;border-radius:18px;color:rgba(255,255,255,.92)}
+body.feed #dm-bar #dmb:hover{background:rgba(255,255,255,.14);color:#fff}
+body.feed #dm-bar #dmb svg{width:22px;height:22px}
 .cb{position:relative;width:36px;height:36px;border-radius:18px;background:none;display:flex;align-items:center;justify-content:center;
   color:rgba(255,255,255,.92);transition:background .15s,transform .1s;flex:none}
 .cb:hover{background:rgba(255,255,255,.14);color:#fff}
@@ -852,11 +874,17 @@ body.feed.paused #feed-card{opacity:1;transform:translateY(0) scale(1);pointer-e
 #feed-cover-fg{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;gap:12px;max-width:460px}
 #feed-cover h2{margin:0;font-size:20px;font-weight:800}
 #feed-cover p{margin:0;font-size:13px;color:rgba(255,255,255,.72)}
-@media (max-width:680px){ #dm-form{display:none} }
+@media (max-width:740px){
+  #dm-bar,#dm-bar:hover,#dm-bar:focus-within{background:none;box-shadow:none;height:auto;border-radius:0;margin-right:0;overflow:visible}
+  #dm-bar .dm-sep,#dm-form{display:none}
+  #dm-bar #dmb{width:36px;height:36px;border-radius:18px;color:rgba(255,255,255,.92)}
+  #dm-bar #dmb:hover{background:rgba(255,255,255,.14);color:#fff}
+  #dm-bar #dmb svg{width:22px;height:22px}
+}
 @media (max-width:420px){ .time{display:none} }
 @media (prefers-reduced-motion:reduce){
   #bar,#ctrls{transform:none}
-  #bar,#ctrls-wrap,#ctrls,.track .rail,.track .buf,.track .fill,.track .knob,#ftitle{transition-duration:.12s;transition-delay:0s}
+  #bar,#ctrls-wrap,#ctrls,#dm-bar,#dm-form,.track .rail,.track .buf,.track .fill,.track .knob,#ftitle{transition-duration:.12s;transition-delay:0s}
 }
 </style></head>
 <body>
@@ -924,9 +952,12 @@ body.feed.paused #feed-card{opacity:1;transform:translateY(0) scale(1);pointer-e
           <div class="track" id="volbar"><div class="rail"></div><div class="fill"></div><div class="knob"></div></div></div>
         <span class="time"><span id="tcur">0:00</span> / <span id="tdur">0:00</span></span>
       </div>
-      <form id="dm-form" autocomplete="off"><input id="dm-input" type="text" maxlength="50" placeholder="登录后发弹幕…" readonly /><button type="submit" id="dm-send">登录</button></form>
       <div class="grp" id="br">
-        <button class="cb" id="dmb" title="弹幕 (D)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-on"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="M6.5 9.5h6M9 13.5h8.5M6.5 13.5h.01M15.5 9.5h2"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-off"><rect x="2.5" y="4.5" width="19" height="15" rx="3" opacity=".55"/><path d="M6.5 9.5h6M9 13.5h8.5" opacity=".55"/><path d="m4 3 16 18"/></svg></button>
+        <div id="dm-bar">
+          <button class="cb" id="dmb" title="弹幕 (D)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-on"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="M6.5 9.5h6M9 13.5h8.5M6.5 13.5h.01M15.5 9.5h2"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="dm-off"><rect x="2.5" y="4.5" width="19" height="15" rx="3" opacity=".55"/><path d="M6.5 9.5h6M9 13.5h8.5" opacity=".55"/><path d="m4 3 16 18"/></svg></button>
+          <i class="dm-sep" aria-hidden="true"></i>
+          <form id="dm-form" autocomplete="off"><input id="dm-input" type="text" maxlength="50" placeholder="登录后发弹幕…" readonly /><button type="submit" id="dm-send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" class="dm-ico"><path d="M12 19V5M6 11l6-6 6 6"/></svg><span class="dm-lbl">登录</span></button></form>
+        </div>
         <div class="wrap"><button class="cb" id="q" title="清晰度">清晰度</button><div class="menu" id="qmenu"></div></div>
         <div class="wrap"><button class="cb" id="spd" title="倍速 ([ / ])">1x</button><div class="menu" id="spdmenu"></div></div>
         <button class="cb" id="fs" title="全屏 (F)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="fs-enter"><path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/></svg><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="fs-exit"><path d="M9 4v4a1 1 0 0 1-1 1H4M20 9h-4a1 1 0 0 1-1-1V4M15 20v-4a1 1 0 0 1 1-1h4M4 15h4a1 1 0 0 1 1 1v4"/></svg></button>
@@ -1345,23 +1376,28 @@ document.body.classList.toggle('nodm', !dm.on);
 $('dmb').onclick = dmToggle;
 
 // --- danmaku compose & account sync ---
-const dmForm = $('dm-form'), dmInput = $('dm-input'), dmSend = $('dm-send');
+const dmBar = $('dm-bar'), dmForm = $('dm-form'), dmInput = $('dm-input'), dmSend = $('dm-send');
 const DM_ID_RE = /^\d{1,30}$/;
 let account = { signedIn: false, nickname: '' };
 let dmSending = false, dmCooldownUntil = 0, dmCooldownTimer = 0;
 let dmComposing = false, dmCompAt = 0, dmBlockSubmit = false, lastLoginReq = 0;
 const dmTyping = () => document.activeElement === dmInput;
 const dmCanPost = () => !!(cur && DM_ID_RE.test(cur.seriesId || '') && DM_ID_RE.test(cur.vid || ''));
+function syncDanmakuText() {
+  if (!dmForm || !dmInput) return;
+  dmForm.classList.toggle('has-text', account.signedIn && dmInput.value.trim().length > 0);
+}
 function syncDanmakuInput() {
   if (!dmForm || !dmInput || !dmSend) return;
   if (!account.signedIn) {
     dmForm.classList.add('guest');
-    dmForm.classList.remove('disabled');
+    dmForm.classList.remove('disabled', 'has-text');
     dmInput.readOnly = true;
     dmInput.disabled = false;
     dmInput.placeholder = '登录后发弹幕…';
-    dmSend.textContent = '登录';
     dmSend.disabled = false;
+    dmSend.title = '登录红果账号';
+    dmSend.setAttribute('aria-label', '登录红果账号');
     return;
   }
   dmForm.classList.remove('guest');
@@ -1370,16 +1406,20 @@ function syncDanmakuInput() {
   dmInput.readOnly = false;
   dmInput.disabled = !ready || dmSending;
   dmInput.placeholder = ready ? '发一条弹幕…' : '当前视频暂不支持弹幕';
+  syncDanmakuText();
   const left = Math.ceil((dmCooldownUntil - Date.now()) / 1000);
   if (dmSending) {
-    dmSend.textContent = '发送中…';
     dmSend.disabled = true;
+    dmSend.title = '发送中…';
+    dmSend.setAttribute('aria-label', '发送中');
   } else if (left > 0) {
-    dmSend.textContent = left + 's';
     dmSend.disabled = true;
+    dmSend.title = '冷却中，请 ' + left + ' 秒后再试';
+    dmSend.setAttribute('aria-label', '冷却中，请 ' + left + ' 秒后再试');
   } else {
-    dmSend.textContent = '发送';
     dmSend.disabled = !ready;
+    dmSend.title = ready ? '发送弹幕 (Enter)' : '当前视频暂不支持弹幕';
+    dmSend.setAttribute('aria-label', ready ? '发送弹幕' : '当前视频暂不支持弹幕');
   }
 }
 function applyAccount(st) {
@@ -1467,10 +1507,15 @@ async function dmSubmit() {
   }
 }
 for (const evName of ['click', 'dblclick']) {
+  if (dmBar) dmBar.addEventListener(evName, e => e.stopPropagation());
   dmForm.addEventListener(evName, e => e.stopPropagation());
 }
+dmForm.addEventListener('click', e => {
+  if (!account.signedIn && e.target === dmForm) { e.preventDefault(); requestLogin(); }
+});
+dmInput.addEventListener('input', syncDanmakuText);
 dmInput.addEventListener('compositionstart', () => { dmComposing = true; });
-dmInput.addEventListener('compositionend', () => { dmComposing = false; dmCompAt = Date.now(); });
+dmInput.addEventListener('compositionend', () => { dmComposing = false; dmCompAt = Date.now(); syncDanmakuText(); });
 dmInput.addEventListener('keydown', e => {
   if (e.key !== 'Enter') return;
   if (dmComposing || e.isComposing || e.keyCode === 229) {

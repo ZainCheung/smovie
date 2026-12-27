@@ -455,9 +455,16 @@ func TestPlayerHTMLContainsDanmakuComposeAndHooks(t *testing.T) {
 	html := string(raw)
 
 	mustContain := []string{
+		`<div id="dm-bar">`,
+		`<i class="dm-sep" aria-hidden="true"></i>`,
 		`<form id="dm-form" autocomplete="off">`,
 		`<input id="dm-input" type="text" maxlength="50"`,
 		`<button type="submit" id="dm-send">`,
+		`class="dm-ico"`,
+		`class="dm-lbl"`,
+		`#dm-form:focus-within,#dm-form.has-text{width:236px}`,
+		`#dm-form.has-text #dm-send:not([disabled]){background:#e50914;color:#fff}`,
+		`syncDanmakuText()`,
 		`dmTyping()`,
 		`compositionstart`,
 		`compositionend`,
@@ -469,7 +476,7 @@ func TestPlayerHTMLContainsDanmakuComposeAndHooks(t *testing.T) {
 		`dm-mine`,
 		`AUTH_REQUIRED`,
 		`body.feed #dm-form{display:none}`,
-		`@media (max-width:680px){ #dm-form{display:none} }`,
+		`@media (max-width:740px){`,
 		`if (Date.now() - dmCompAt < 80) {`,
 		`if (dmTyping()) dmInput.blur();`,
 		`document.body.classList.remove('dm-typing');`,
