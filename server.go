@@ -250,7 +250,8 @@ func startMediaServer(lib *library, events playerEvents) (*mediaServer, error) {
 		}
 		_, _ = strings.NewReplacer("{{MUTED}}", muted,
 			"{{HOST_FS}}", strconv.FormatBool(s.hostFS.Load()),
-			"{{CUSTOM}}", strconv.FormatBool(customControls())).WriteString(w, playerHTML)
+			"{{CUSTOM}}", strconv.FormatBool(customControls()),
+			"{{HIGH_RATE_MSE}}", strconv.FormatBool(highRateMSE())).WriteString(w, playerHTML)
 	})
 	mux.HandleFunc("GET /media/{file}", s.media)
 	mux.HandleFunc("GET /current", func(w http.ResponseWriter, r *http.Request) {
@@ -499,6 +500,14 @@ func customControls() bool {
 	return runtime.GOOS != "darwin" || os.Getenv("SMOVIE_NATIVE_CONTROLS") == ""
 }
 
+// highRateMSE reports whether the platform's WebView needs Media Source
+// Extensions (fMP4) to play rates above 2x smoothly. On macOS, WKWebView's
+// AVPlayer pipeline drops to keyframes only above 2.0x, whereas MSE uses
+// AVSampleBufferDisplayLayer and renders all frames smoothly.
+func highRateMSE() bool {
+	return runtime.GOOS == "darwin"
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	writeJSONStatus(w, http.StatusOK, v)
 }
@@ -542,8 +551,27 @@ func (s *mediaServer) currentKey() string {
 }
 
 func (s *mediaServer) media(w http.ResponseWriter, r *http.Request) {
-	vid := strings.TrimSuffix(r.PathValue("file"), ".mp4")
+	file := r.PathValue("file")
+	fmp4 := strings.HasSuffix(file, ".fmp4")
+	var vid string
+	if fmp4 {
+		vid = strings.TrimSuffix(file, ".fmp4")
+	} else {
+		vid = strings.TrimSuffix(file, ".mp4")
+	}
 	if !keyPattern.MatchString(vid) {
+		http.NotFound(w, r)
+		return
+	}
+	if fmp4 {
+		if s.lib.cached(vid) {
+			writeFMP4Stream(w, r, s.lib.path(vid), nil)
+			return
+		}
+		if j := s.lib.streaming(vid); j != nil {
+			writeFMP4Stream(w, r, s.lib.path(vid), j)
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -972,11 +1000,205 @@ const $ = id => document.getElementById(id);
 // see takeSpare. onV listens to whichever plays.
 let v = $('v');
 const onV = (type, fn) => { for (const el of [$('v'), $('v2')]) el.addEventListener(type, e => { if (e.target === v) fn(e); }); };
-const MUTED = {{MUTED}}, CUSTOM = {{CUSTOM}};
+const MUTED = {{MUTED}}, CUSTOM = {{CUSTOM}}, HIGH_RATE_MSE = {{HIGH_RATE_MSE}};
 let HOST_FS = {{HOST_FS}}; // the app puts the player in full screen, with its panel
+const MS_CTOR = window.MediaSource || window.ManagedMediaSource;
+const needsMSE = rate => HIGH_RATE_MSE && !!MS_CTOR && rate > 2.001;
+const desiredRate = () => hold.on ? HOLD_RATE : store.get('speed', 1);
 let cur = null, token = 0, sent = false;
 let quals = [], switching = null; // the episode's resolutions; the quality being switched to
+let rateSwitch = null, rateFreeze = false, rateFreezeTimer = 0; // active <video> upgrading to MSE for >2x
 let lastReport = 0;
+
+function clearVideo(el) {
+  if (el._mse) {
+    try { el._mse.abort.abort(); } catch (_) {}
+    const url = el._mse.url;
+    el._mse = null;
+    el.pause(); el.removeAttribute('src'); el.load();
+    if (url) setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 0);
+  } else {
+    el.pause(); el.removeAttribute('src'); el.load();
+  }
+  el._mediaKey = '';
+}
+function setNativeMedia(el, key, autoPlay) {
+  clearVideo(el);
+  el._mediaKey = key;
+  el.src = '/media/' + key + '.mp4';
+  if (autoPlay) el.play().catch(() => { if (el === v) syncPaused(); });
+  else el.load();
+}
+function isBufferedAt(el, t) {
+  for (let i = 0; i < el.buffered.length; i++) {
+    if (el.buffered.start(i) <= t + 0.15 && el.buffered.end(i) >= t - 0.15) return true;
+  }
+  return false;
+}
+function endRateFreeze() {
+  clearTimeout(rateFreezeTimer); rateFreezeTimer = 0;
+  if (!rateFreeze) return;
+  rateFreeze = false;
+  if (!advancing) freezeEl.classList.remove('show');
+  syncPaused();
+}
+function finishRateSwitch(el) {
+  if (el !== v || !rateSwitch) return;
+  const rs = rateSwitch;
+  rateSwitch = null;
+  if (rs.play) {
+    el.play().catch(() => syncPaused());
+    if (el.requestVideoFrameCallback) el.requestVideoFrameCallback(endRateFreeze);
+    else setTimeout(endRateFreeze, 80);
+  } else {
+    endRateFreeze();
+  }
+}
+function attachMSE(el, key, opts) {
+  opts = opts || {};
+  clearVideo(el);
+  if (!MS_CTOR) {
+    if (opts.fallback !== false) setNativeMedia(el, key, !!opts.autoPlay);
+    return;
+  }
+  const abort = new AbortController();
+  const state = { abort, url: '', key, fallback: opts.fallback !== false, autoPlay: !!opts.autoPlay, failed: false };
+  el._mse = state;
+  el._mediaKey = key;
+  const isActive = () => el._mse === state && !abort.signal.aborted;
+  const fallbackNative = () => {
+    if (!isActive() || state.failed) return;
+    state.failed = true;
+    if (!state.fallback) { clearVideo(el); return; }
+    const keepT = (el === v && rateSwitch) ? rateSwitch.t : (el.currentTime || 0);
+    const keepPlay = (el === v && rateSwitch) ? rateSwitch.play : (!el.paused || state.autoPlay);
+    if (el === v && keepT > 0.2 && !rateSwitch) {
+      rateSwitch = { key, t: keepT, rate: desiredRate(), play: keepPlay };
+    }
+    setNativeMedia(el, key, keepPlay);
+  };
+  state.fallbackNative = fallbackNative;
+  (async () => {
+    const resp = await fetch('/media/' + key + '.fmp4', { signal: abort.signal });
+    if (!isActive()) return;
+    if (!resp.ok || !resp.body) { fallbackNative(); return; }
+    const mime = resp.headers.get('X-Media-Mime') || '';
+    if (!mime || !MS_CTOR.isTypeSupported(mime)) { fallbackNative(); return; }
+    const ms = new MS_CTOR();
+    if (MS_CTOR !== window.MediaSource) el.disableRemotePlayback = true;
+    const objURL = URL.createObjectURL(ms);
+    state.url = objURL;
+    const opened = new Promise((resolve, reject) => {
+      ms.addEventListener('sourceopen', resolve, { once: true });
+      abort.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+    el.src = objURL;
+    await opened;
+    if (!isActive()) return;
+    const sb = ms.addSourceBuffer(mime);
+    const waitUpdate = () => new Promise((resolve, reject) => {
+      if (!sb.updating) { resolve(); return; }
+      const onEnd = () => { sb.removeEventListener('error', onErr); resolve(); };
+      const onErr = e => { sb.removeEventListener('updateend', onEnd); reject(e); };
+      sb.addEventListener('updateend', onEnd, { once: true });
+      sb.addEventListener('error', onErr, { once: true });
+      abort.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+    const appendChunk = async chunk => {
+      if (!chunk || !chunk.byteLength || !isActive()) return;
+      await waitUpdate();
+      if (!isActive() || ms.readyState !== 'open') return;
+      try {
+        sb.appendBuffer(chunk);
+      } catch (err) {
+        if (err && err.name === 'QuotaExceededError' && el.currentTime > 15) {
+          await waitUpdate();
+          sb.remove(0, Math.max(0, el.currentTime - 10));
+          await waitUpdate();
+          if (!isActive() || ms.readyState !== 'open') return;
+          sb.appendBuffer(chunk);
+        } else {
+          throw err;
+        }
+      }
+      await waitUpdate();
+    };
+    const reader = resp.body.getReader();
+    let startedPlay = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (!isActive()) { try { reader.cancel(); } catch (_) {} return; }
+      if (done) break;
+      await appendChunk(value);
+      if (el === v && rateSwitch && rateSwitch.key === key && el.readyState >= 1) {
+        const targetT = Math.min(rateSwitch.t, Math.max(0, (isFinite(el.duration) ? el.duration : rateSwitch.t) - 0.1));
+        if (isBufferedAt(el, targetT)) {
+          if (Math.abs(el.currentTime - targetT) > 0.25) el.currentTime = targetT;
+          finishRateSwitch(el);
+          startedPlay = true;
+        }
+      } else if (!startedPlay && state.autoPlay && !(el === v && rateSwitch) && el.readyState >= 2) {
+        startedPlay = true;
+        el.play().catch(() => { if (el === v) syncPaused(); });
+      }
+    }
+    await waitUpdate();
+    if (isActive() && ms.readyState === 'open') {
+      try { ms.endOfStream(); } catch (_) {}
+    }
+    if (!isActive()) return;
+    if (el === v && rateSwitch && rateSwitch.key === key) {
+      const targetT = Math.min(rateSwitch.t, Math.max(0, (isFinite(el.duration) ? el.duration : rateSwitch.t) - 0.1));
+      if (targetT > 0.1 && Math.abs(el.currentTime - targetT) > 0.25) el.currentTime = targetT;
+      finishRateSwitch(el);
+    } else if (state.autoPlay && !startedPlay && el.paused && !el.ended) {
+      el.play().catch(() => { if (el === v) syncPaused(); });
+    }
+  })().catch(() => {
+    if (isActive()) fallbackNative();
+  });
+}
+function loadMedia(el, key, autoPlay) {
+  if (needsMSE(desiredRate())) attachMSE(el, key, { autoPlay, fallback: true });
+  else setNativeMedia(el, key, autoPlay);
+}
+function upgradeToMSE(rate) {
+  if (!cur || !v._mediaKey || v._mediaKey !== cur.key || v._mse) return;
+  const key = cur.key;
+  const wasPlaying = !v.paused && !v.ended;
+  const resumeAt = isFinite(v.currentTime) ? v.currentTime : 0;
+  if (freeze()) {
+    rateFreeze = true;
+    clearTimeout(rateFreezeTimer);
+    rateFreezeTimer = setTimeout(endRateFreeze, 1500);
+  }
+  rateSwitch = { key, t: resumeAt, rate, play: wasPlaying };
+  paintSpeed();
+  attachMSE(v, key, { autoPlay: false, fallback: true });
+  // If next episode was prerolled as native MP4, refresh it as MSE too.
+  if (spare.info && !spare.el._mse) {
+    const si = spare.info;
+    dropSpare();
+    preroll(si);
+  }
+}
+function applyRate(r, persist) {
+  if (persist) {
+    if (hold.on) holdReset();
+    store.set('speed', r);
+  }
+  if (rateSwitch) {
+    rateSwitch.rate = r;
+    paintSpeed();
+    return;
+  }
+  if (needsMSE(r) && cur && v._mediaKey === cur.key && !v._mse) {
+    upgradeToMSE(r);
+    return;
+  }
+  v.playbackRate = r;
+  paintSpeed();
+}
 // report tells the app where the episode is, for the history.
 function report(ended) {
   if (!cur || !v.getAttribute('src') || !isFinite(v.duration) || !v.duration) return;
@@ -1030,6 +1252,7 @@ function load(info) {
   }
   if (lift) lift();
   if (retire) retire();
+  rateSwitch = null; endRateFreeze();
   queued = null;
   if (spareFits(info)) { takeSpare(info); return; }
   dropSpare();
@@ -1050,7 +1273,7 @@ function load(info) {
   clearTimeout(loadingTimer);
   const go = () => {
     if (my !== token) return;
-    v.pause(); v.removeAttribute('src'); v.load();
+    clearVideo(v);
     if (seamless) loadingTimer = setTimeout(() => { if (my === token && !v.getAttribute('src')) { unfreeze(); show('loading', true); } }, 600);
     else show('loading', true);
     poll(my);
@@ -1076,7 +1299,7 @@ function freeze() {
   frozen = frames(3);
   return true;
 }
-function unfreeze() { advancing = false; freezeEl.classList.remove('show'); clearTimeout(loadingTimer); syncPaused(); }
+function unfreeze() { advancing = false; rateFreeze = false; clearTimeout(rateFreezeTimer); rateFreezeTimer = 0; freezeEl.classList.remove('show'); clearTimeout(loadingTimer); syncPaused(); }
 // The next episode takes the frozen frame's place once it shows. WebKit
 // tells of a frame a frame before the screen has the new video's layer,
 // which would show its black for that frame: wait for a few.
@@ -1102,18 +1325,18 @@ function preroll(info) {
   dropSpare();
   if (info.start > 3) return; // it picks up mid-episode: a seek is no faster than a load
   spare.info = info;
-  spare.el.src = '/media/' + info.key + '.mp4';
-  spare.el.load();
+  loadMedia(spare.el, info.key, false);
   if (info.seriesId && info.vid) fetch('/danmaku?s=' + info.seriesId + '&v=' + info.vid).catch(() => {});
 }
 function dropSpare() {
   spare.info = null;
-  if (!spare.el.getAttribute('src')) return;
-  spare.el.pause(); spare.el.removeAttribute('src'); spare.el.load();
+  if (!spare.el.getAttribute('src') && !spare.el._mse) return;
+  clearVideo(spare.el);
 }
 // A <video> alone in the system's full screen, or in picture in picture,
 // can't hand that over to the other.
 const spareFits = info => spare.info && spare.info.key === info.key && spare.el.readyState >= 3
+  && (!needsMSE(desiredRate()) || !!spare.el._mse)
   && !document.pictureInPictureElement && fsEl() !== v;
 // takeSpare makes the spare the <video> that plays. The old one shows until
 // the spare has a frame, and plays on, unseen: stopping a <video> stalls
@@ -1143,7 +1366,7 @@ function takeSpare(info, ending) {
     const later = setTimeout(() => retire && retire(), 1000);
     retire = () => {
       retire = null; clearTimeout(later);
-      old.pause(); old.removeAttribute('src'); old.load();
+      clearVideo(old);
       if (queued) { const q = queued; queued = null; preroll(q); }
     };
   };
@@ -1181,9 +1404,8 @@ async function poll(my) {
   if (st.phase === 'ready' || st.stream) {
     feedPlayErr = '';
     feedLoadSub = '';
-    v.src = '/media/' + cur.key + '.mp4';
     show('loading', false);
-    v.play().catch(() => syncPaused());
+    loadMedia(v, cur.key, true);
     return;
   }
   if (st.phase === 'error') {
@@ -1260,7 +1482,7 @@ const DM_SECONDS = 8; // of video, to cross the picture
 const dm = { vid: '', items: [], next: 0, lastTime: 0, on: store.get('danmaku', true), token: 0, live: new Set(), lanes: [], recent: new Map() };
 const dmLayer = $('dm');
 function dmVideoReady() {
-  return !!(cur && dm.vid === cur.vid && v.readyState >= 1 && v.getAttribute('src') === '/media/' + cur.key + '.mp4');
+  return !!(cur && dm.vid === cur.vid && v.readyState >= 1 && v._mediaKey === cur.key);
 }
 function dmClear() { for (const a of dm.live) a.cancel(); dm.live.clear(); dmLayer.textContent = ''; dm.lanes = []; dm.recent.clear(); }
 function dmSeek() {
@@ -1591,7 +1813,7 @@ function paintFeed() {
 
   const sameCur = !!(cur && f.seriesId && cur.seriesId === f.seriesId);
   const errMsg = f.err || (sameCur ? feedPlayErr : '');
-  const sameSeriesPlaying = !!(sameCur && v.getAttribute('src') && !f.pending && !errMsg);
+  const sameSeriesPlaying = !!(sameCur && (v.getAttribute('src') || rateSwitch) && !f.pending && !errMsg);
   if (sameSeriesPlaying) {
     coverEl.classList.remove('show');
   } else {
@@ -1644,7 +1866,8 @@ $('fc-retry').onclick = () => {
   feedPlayErr = '';
   feedLoadSub = '正在重新加载…';
   if (feedData) feedData = Object.assign({}, feedData, {err: ''});
-  v.pause(); v.removeAttribute('src'); v.load();
+  rateSwitch = null; endRateFreeze();
+  clearVideo(v);
   cur = null;
   show('error', false);
   paintFeed();
@@ -1673,8 +1896,17 @@ onV('play', () => { feedPlayErr = ''; show('ended', false); syncPaused(); paintF
 onV('loadeddata', () => { paintFeed(); });
 onV('canplay', () => { paintFeed(); });
 onV('volumechange', () => { if (!MUTED) { store.set('volume', v.volume); store.set('muted', v.muted); } });
-onV('ratechange', () => { if (v.readyState && !hold.on) store.set('speed', v.playbackRate); });
+onV('ratechange', () => { if (v.readyState && !hold.on && !rateSwitch) store.set('speed', v.playbackRate); });
 onV('loadedmetadata', () => {
+  if (rateSwitch && cur && rateSwitch.key === cur.key) {
+    v.playbackRate = hold.on ? HOLD_RATE : rateSwitch.rate;
+    const targetT = Math.min(rateSwitch.t, Math.max(0, (isFinite(v.duration) ? v.duration : rateSwitch.t) - 0.1));
+    if (targetT > 0.1) v.currentTime = targetT;
+    dmSeek();
+    if (!v._mse || isBufferedAt(v, targetT)) finishRateSwitch(v);
+    syncPaused();
+    return;
+  }
   v.playbackRate = hold.on ? HOLD_RATE : store.get('speed', 1);
   if (switching) { v.currentTime = Math.min(switching.t, Math.max(0, v.duration - 1)); toast('已切换至 ' + switching.label); switching = null; }
   else if (cur && cur.start > 3 && cur.start < v.duration - 5) { v.currentTime = cur.start; toast('从 ' + clock(cur.start) + ' 继续播放'); }
@@ -1707,7 +1939,10 @@ function endScreen() {
   $('endtitle').textContent = hasNext() ? '第 ' + cur.ep + ' 集已播完' : '全剧终';
   show('ended', true);
 }
-onV('error', () => { if (v.getAttribute('src')) { unfreeze(); feedPlayErr = '视频无法解码或片源已失效，请重试'; $('emsg').textContent = '视频无法解码，请重试'; show('error', true); } });
+onV('error', () => {
+  if (v._mse && v._mse.fallbackNative && !v._mse.failed) { v._mse.fallbackNative(); return; }
+  if (v.getAttribute('src')) { rateSwitch = null; unfreeze(); feedPlayErr = '视频无法解码或片源已失效，请重试'; $('emsg').textContent = '视频无法解码，请重试'; show('error', true); }
+});
 onV('dblclick', e => { e.preventDefault(); toggleFS(); });
 
 $('prev').onclick = () => step('prev');
@@ -1734,7 +1969,7 @@ function wake() {
   resetIdle();
 }
 function syncPaused() {
-  const shown = !!(v && v.paused && v.getAttribute('src') && !advancing && !(v.ended && goesOn())
+  const shown = !!(v && v.paused && v.getAttribute('src') && !advancing && !rateSwitch && !rateFreeze && !(v.ended && goesOn())
     && $('loading').hidden && $('error').hidden && $('ended').hidden);
   document.body.classList.toggle('paused', shown);
   if (dmTyping()) {
@@ -1759,6 +1994,7 @@ document.addEventListener('mouseleave', () => {
   if (!busy()) sleep();
 });
 onV('pause', () => {
+  if (rateSwitch || rateFreeze) return;
   if (!v.ended) report(false);
   if (advancing || (v.ended && goesOn())) return; // going on: no controls
   syncPaused();
@@ -1776,10 +2012,11 @@ function volume(d) {
   toast('音量 ' + Math.round(v.volume * 100) + '%');
 }
 function speed(d) {
-  let i = SPEEDS.findIndex(x => x >= v.playbackRate - 0.01); if (i < 0) i = 1;
+  const curRate = rateSwitch ? rateSwitch.rate : v.playbackRate;
+  let i = SPEEDS.findIndex(x => x >= curRate - 0.01); if (i < 0) i = 1;
   i = Math.max(0, Math.min(SPEEDS.length - 1, i + d));
-  v.playbackRate = SPEEDS[i]; store.set('speed', v.playbackRate);
-  toast(v.playbackRate + 'x 倍速');
+  applyRate(SPEEDS[i], true);
+  toast(SPEEDS[i] + 'x 倍速');
 }
 function key(k, shift) {
   if (feedMode && !shift && (k === 'ArrowUp' || k === 'w' || k === 'W' || k === 'k' || k === 'K')) { post('/feed?to=prev'); return true; }
@@ -1795,7 +2032,7 @@ function key(k, shift) {
   else if (k === 'm' || k === 'M') { v.muted = !v.muted; toast(v.muted ? '已静音' : '取消静音'); }
   else if (k === '[' || k === '-') speed(-1);
   else if (k === ']' || k === '=') speed(1);
-  else if (k === '\\') { v.playbackRate = 1; store.set('speed', 1); toast('1x 倍速'); }
+  else if (k === '\\') { applyRate(1, true); toast('1x 倍速'); }
   else if (k === 'f' || k === 'F') toggleFS();
   else if (k === 'd' || k === 'D') dmToggle();
   else if (k === 'Escape' && (HOST_FS || feedMode)) post('/fullscreen?to=off');
@@ -1848,12 +2085,12 @@ function holdEnd(force) {
   if (hold.locked && !force) return;
   const wasLocked = hold.locked;
   holdReset();
-  v.playbackRate = store.get('speed', hold.rate);
+  applyRate(store.get('speed', hold.rate), false);
   if (hold.paused && !wasLocked) v.pause();
 }
 // A speed chosen meanwhile, as from the menu, ends it where it is.
 onV('ratechange', () => {
-  if (!hold.on || !v.readyState || v.playbackRate === HOLD_RATE) return; // a new episode's load resets it
+  if (!hold.on || rateSwitch || !v.readyState || v.playbackRate === HOLD_RATE) return; // a new episode's load resets it
   holdReset();
   store.set('speed', v.playbackRate);
 });
@@ -1989,7 +2226,7 @@ function paintVolume() {
   setBar($('volbar'), v.muted ? 0 : v.volume);
 }
 function paintSpeed() {
-  const r = v.playbackRate;
+  const r = rateSwitch ? rateSwitch.rate : v.playbackRate;
   $('spd').textContent = (Math.round(r * 100) / 100) + 'x';
   for (const b of $('spdmenu').children) b.classList.toggle('on', Math.abs(+b.dataset.r - r) < 0.01);
 }
@@ -2018,7 +2255,7 @@ function setupControls() {
   for (const r of SPEEDS.slice().reverse()) {
     const b = document.createElement('button');
     b.dataset.r = r; b.textContent = r + 'x';
-    b.onclick = () => { v.playbackRate = r; store.set('speed', r); menu.classList.remove('open'); syncMenus(); toast(r + 'x 倍速'); };
+    b.onclick = () => { applyRate(r, true); menu.classList.remove('open'); syncMenus(); toast(r + 'x 倍速'); };
     menu.appendChild(b);
   }
   $('spd').onclick = e => { e.stopPropagation(); $('qmenu').classList.remove('open'); menu.classList.toggle('open'); syncMenus(); paintSpeed(); };
@@ -2044,7 +2281,7 @@ function setupControls() {
   onV('ratechange', paintSpeed);
   onV('loadedmetadata', paintQuality);
   onV('emptied', paintQuality);
-  const playing = () => document.body.classList.toggle('playing', !v.paused);
+  const playing = () => { if (rateSwitch) return; document.body.classList.toggle('playing', !v.paused); };
   onV('play', playing); onV('pause', playing);
   paintTime(); paintVolume(); paintSpeed(); paintQuality();
 }
